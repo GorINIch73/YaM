@@ -122,6 +122,24 @@ yandexMusic.prototype.setTrackFavourite = function (data, liked) {
 - `client.tracks.likeTracks` сам ставит нужные заголовки (`Authorization`, `X-Yandex-Music-Client`, form-urlencoded) — меньше шансов получить 403, чем при ручном axios.
 - Токен из `token.js` (oauth.mobile.yandex.net) для likes подходит; при `auth: token` из UI — тоже, если токен музыкальный, а не «паспортный».
 
+### Шаг 3.1. Важно: в consume-режиме `state.service = "mpd"` (проверено на устройстве и по исходникам Volumio)
+
+Первый вариант реализации лайков не работал на устройстве: в журнале не было ни `favourite sent`, ни `favourite failed`. Причина не в Яндексе, а в маршрутизации Volumio:
+
+- В consume-режиме `CoreStateMachine::getState()` отдаёт `service: this.consumeState.service`, а `syncState()` заполняет его из состояния MPD (`stateService.service = "mpd"`). `GET /api/v1/getState` подтверждает: `service: "mpd"`, `uri: "http://127.0.0.1:<port>/?codec=..."`.
+- Фронтенд шлёт `addToFavourites(playerService.state)`, то есть `service: "mpd"`.
+- `PlaylistManager.addToFavourites()` (`app/playlistManager.js`) ищет плагин по `data.service`: `getPlugin('music_service', 'mpd')`, а не `yam`. У MPD-плагина метода `addToFavourites` нет, поэтому core уходит в generic-ветку `commonAddToPlaylist('/data/favourites/', 'favourites', 'mpd', uri)`; для URL потока (`http://...`) она зависает на `mpd lsInfo` — лайк никуда не уходит и ничего не логируется.
+- `removeFromFavourites()` устроен так же: `executeOnPlugin('music_service', data.service, 'removeFromFavourites', ...)`, то есть при `service:"mpd"` вызывается MPD-плагин.
+
+Исправление (проверено моками маршрутизации и живым API):
+
+1. В `onStart` вешается мост на экземпляр MPD-плагина (`installMpdBridge`): `addToFavourites`/`removeFromFavourites` для URI, которые резолвятся в трек Яндекса (`streamTrack[uri]` или `yam/track/...`), вызывают `setTrackFavourite`; для остальных URI сохраняется исходное поведение (оригинальный метод или `commonAddToPlaylist`). Там же перехватываются `next`/`previous` (см. раздел 15). В `onStop` мост снимается (`removeMpdBridge`).
+2. `streamTrack` (URL потока → числовой id трека) заполняется в `clearAddPlayTrack` и `prefetch`, поэтому URL из `state.uri` резолвится и для prefetch'енного/играющего трека.
+3. Сердечко в UI: core после каждого `pushState` вызывает `checkFavourites()` и перетирает сердечко по локальной базе Volumio, поэтому `onPushState` вызывает `refreshCurrentTrackFavourite(state)`: берёт статус из кэша лайков/`favouriteOverride` и через 150 мс после `checkFavourites` эмитит `emitFavourites` с фактическим статусом Яндекса (с проверкой `favouriteRefreshSeq`, чтобы старое событие не перебило новое).
+4. `setTrackFavourite` после успеха записывает `favouriteOverride`, сбрасывает кэш `client._yamLikedTrackCache` и кэш треков плейлиста `uid:3`.
+5. **Ловушка с промисами:** `kew@0.7` не имеет `.catch` (только `.fail`), а `yandex-music-client` возвращает `CancelablePromise` с `.catch`, но без `.fail`. Нельзя смешивать: `Playlist.getLikedTrackIds` теперь всегда возвращает Kew-promise (`libQ.defer`), а в цепочках от неё используется `.fail`; внутри обёртки клиента — `.then(onFulfilled, onRejected)`. Иначе на кэшированной ветке (или на цепочке `checkUid`) падает `TypeError: ...catch is not a function`.
+6. Проверено на живом аккаунте (`uid 335341972`, 8592 лайка): `getLikedTrackIds` парсит `result.library.tracks`, `POST /users/{uid}/likes/tracks/remove` и `/add-multiple` через `axios` с `application/x-www-form-urlencoded` меняют список и восстанавливают его, `mpd.addToFavourites/removeFromFavourites` через мост синхронизируют аккаунт, `markFavouriteStates` верно ставит `favourite`.
+
 ### Шаг 4. Сердечко в UI (выбрать один вариант)
 
 - **A. Минимальный (рекомендую для начала):** только `emitFavourites` после успешного лайка (см. выше). Работает до следующего `pushState`, который пересчитывает сердечко из внутренней базы Volumio. Лайк в аккаунте будет правильным, индикация — «плавающей».
@@ -373,6 +391,24 @@ ts = Math.floor(Date.now() / 1000)   // секунды, не миллисеку�
 | Причина — авария инфраструктуры Яндекса | В ответах нет признаков сбоя: запросы проходят (200), URL ведут на `strm*.strm.yandex.net/music-v2/raw/…`, качество стабильно `nq`. 403 `not-allowed` появляется только при частых запросах (троттлинг), а не как массовое отключение |
 
 Риск на будущее: если сервер начнёт отдавать `flac-mp4`, текущий `track.js` назначает такому потоку `ext = '.flac'`, и MPD выберет декодер FLAC для MP4-контейнера → ошибка воспроизведения. Если это появится, для `flac-mp4` нужен отдельный путь (декодер ffmpeg) либо запрос только `raw` + `flac`.
+
+---
+
+## 15. Переработка слежения за воспроизведением и жанры (20.12.2026)
+
+Причина переделки: при потоке `flac-mp4` через прокси URL приходит из `get-file-info` асинхронно, а MPD в consume-режиме отдаёт состояние с `service: "mpd"` и URL прокси. Старая логика одновременно (а) меняла `current_track` в `prefetch` (P2), (б) не имела защиты от гонок `clearAddPlayTrack`/`prefetch`, (в) полагалась на `mpdPlaylistCount` в `next()`, (г) не перехватывала `next`/`previous` у MPD-плагина. Итог: порядок очереди и играющий трек расходились, лайк уходил/не уходил не тому треку, «назад» не работал.
+
+Что сделано:
+
+1. **Единый источник истины — core queue + фактический `state.uri`.** `syncPlayingTrack(state)` в `onPushState` резолвит реально играющий трек: по `trackInfo[state.uri]` (поток) или по `yam/track/<id>` (переходное состояние). Только здесь меняется `self.current_track`; `prefetch` больше никогда не перезаписывает текущий трек. `trackInfo` хранит снимок трека (id, playlist_id, title, duration, streamUri) по URL потока и по queue-uri.
+2. **Эпохи и гонки.** `playSeq` увеличивается в `clearAddPlayTrack` и при реальной смене трека (`syncPlayingTrack`). Асинхронные `getTrackUrl` в `clearAddPlayTrack`/`prefetch` проверяют свой `seq` перед каждым MPD-действием (`addid`, теги, `consume`, `play`) — устаревший ответ молча отбрасывается и не добавляет чужой поток в MPD. `prefetch` дедуплицируется одним слотом (`prefetched`/`prefetchInFlight`); повторный вызов для уже prefetch'енного трека не делает второй `addid`. Это устраняет «сдвиг» порядка при быстром next/previous и медленном `get-file-info`.
+3. **next/previous в consume-режиме.** Core маршрутизирует `next`/`previous` on `consumeState.service` = `"mpd"`, поэтому мост MPD-плагина для YaM-потока вызывает `self.next()`/`self.previous()`. `next()` всегда `stateMachine.play(currentPosition + 1)` (позиция очереди остаётся синхронной с UI), `previous()` — `stateMachine.play(currentPosition - 1)`, на первой позиции — `mpdPlugin.seek(0)`. Первый клик «назад» по-прежнему рестартит трек (стандарт Volumio), второй в течение 3 с уходит в очередь.
+4. **Радио.** Фидбек `trackFinished`/`skip`/`trackStarted` и пополнение очереди привязаны к фактической смене играющего трека (а не к `prefetch`). Пополнение только при остатке < 5 треков той же станции в очереди, с блокировкой `radioRefillInFlight` на время запроса и повторной проверкой станции после ответа; новые треки добавляются одним `addQueueItems` в порядке ответа. Ушли дубли и чужие треки в конце очереди.
+5. **Лайки.** Мост `addToFavourites`/`removeFromFavourites` + `refreshCurrentTrackFavourite` после `pushState` (см. 3.1); `streamTrack`/`trackInfo` теперь наполняются и для фактического потока, и для prefetch, поэтому сердечко в состоянии `service:"mpd"` стабильно синхронизируется с аккаунтом. Проверено на живом аккаунте: unlike/like меняют `/users/{uid}/likes/tracks`, сердечко обновляется.
+6. **Жанры и плейлисты.** В корень добавлен раздел «Жанры» (`MY_GENRES`): `client.default.getGenres()` → до 34 жанров (кроме `all`), `genreToFolder` с обложкой; маршрут `yam/genre/<id>` → `client.tags.getPlaylistsIdsByTag(id)` (до 40 id) → `client.playlists.getPlaylistsByIds({playlistIds})` → `result.playlists` маппится через `landingToPlaylist`. Чужие плейлисты (`uid:kind`) корректно открываются через `GET /users/{userId}/playlists/{kind}` (проверено на `103372440:2440`, `139954184:2233`); `fetchPlaylist` теперь берёт `title` из ответа API.
+7. **Ловушки промисов (повторно):** `kew` — `.fail`/`.then(ok, err)`, `CancelablePromise` — `.catch`/`.then(ok, err)`. Для асинхронных хелперов, возвращающих смешанные промисы (`refillRadio`, фидбек радио), используется `.then(null, err)`; `getLikedTrackIds` всегда возвращает Kew.
+
+Проверка после изменений: `node --check`, моки гонок `clearAddPlayTrack`/`prefetch`, дедупликации, stale-эпохи, радио-фидбека/лимита/лука, моста next/previous, живые проверки с токеном: `listRoot` (радио/рекомендации/34 жанра), `browseGenre('pop')` (25 плейлистов), фетч плейлиста (`Громкие новинки: поп`, 80 треков), лайк/анлайк через MPD-хук с восстановлением.
 
 ---
 

@@ -31,7 +31,8 @@ Playlist.prototype.getLikedTrackIds = function() {
     if (cache && cache.userId == String(self.user_id) && cache.expiresAt > now) {
         return libQ.resolve(cache.ids);
     }
-    return self.client.tracks.getLikedTracksIds(self.user_id).then(function(resp) {
+    var defer = libQ.defer();
+    self.client.tracks.getLikedTracksIds(self.user_id).then(function(resp) {
         var result = (resp || {}).result || resp || {};
         var library = result.library || result;
         var liked = Array.isArray(library.tracks) ? library.tracks :
@@ -51,8 +52,11 @@ Playlist.prototype.getLikedTrackIds = function() {
             expiresAt: Date.now() + 60000,
             ids: ids
         };
-        return ids;
+        defer.resolve(ids);
+    }, function(err) {
+        defer.reject(err);
     });
+    return defer.promise;
 };
 
 Playlist.prototype.markFavouriteStates = function(items) {
@@ -66,7 +70,7 @@ Playlist.prototype.markFavouriteStates = function(items) {
             item.favourite = !!ids[id];
         });
         return items;
-    }).catch(function(err) {
+    }).fail(function(err) {
         if (self.logger && self.logger.warn) {
             self.logger.warn('Unable to load Yandex likes for browse display: ' + (err && err.message ? err.message : err));
         }
@@ -189,6 +193,25 @@ Playlist.prototype.stationToRadio = function(station) {
     };
 };
 
+Playlist.prototype.genreToFolder = function(genre) {
+    var image = '';
+    if (genre && genre.images) {
+        image = genre.images['208x208'] || genre.images['300x300'] || '';
+        image = image.replace(/^http:/, 'https:');
+    }
+    return {
+        id: genre.id,
+        service: 'yam',
+        type: 'folder',
+        name: genre.title,
+        title: genre.title,
+        album: '',
+        artist: '',
+        albumart: image || '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: 'yam/genre/' + genre.id
+    };
+};
+
 Playlist.prototype.fetch = function() {
     var self = this;
 
@@ -255,6 +278,7 @@ Playlist.prototype.fetchPlaylist = function() {
     var kind = (ids.length > 1) ? ids[1] : ids[0];
 
     self.client.playlists.getPlaylistById(user_id, kind).then(function (resp) {
+        if (resp.result.title) self.title = resp.result.title;
         self.tracks = resp.result.tracks.map(function (x) { return self.trackToSong(x.track, false, false, self.playlist_id); });
         defer.resolve(self.tracks);
     }).catch(function (err) {

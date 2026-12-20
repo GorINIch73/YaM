@@ -38,6 +38,17 @@ function yandexMusic(context) {
     // MPD stream URL -> numeric Yandex track id. Volumio sends the stream URL
     // as state.uri, so this restores the track identity for likes.
     self.streamTrack = {};
+    // Queue uri / stream URL -> track snapshot. Whoever actually starts
+    // playing (state.uri) becomes current_track; prefetch never changes it.
+    self.trackInfo = {};
+    self.playSeq = 0;
+    self.prefetched = null;
+    self.prefetchInFlight = null;
+    self.radioRefillInFlight = '';
+    self.lastPlaybackState = null;
+    self.genreTitles = {};
+    self.favouriteOverride = null;
+    self.favouriteRefreshSeq = 0;
 
     self.proxy = new proxy(self.logger);
 }
@@ -60,6 +71,7 @@ yandexMusic.prototype.onStart = function() {
 
     self.addToBrowseSources();
     self.mpdPlugin = self.commandRouter.pluginManager.getPlugin('music_service', 'mpd');
+    self.installMpdBridge();
 
     self.commandRouter.addCallback('volumioPushState', self.onPushState.bind(self));
 
@@ -82,6 +94,7 @@ yandexMusic.prototype.onStop = function() {
     var self = this;
 
     self.removeFromBrowseSources();
+    self.removeMpdBridge();
 
     self.proxy.stop();
 
@@ -167,6 +180,11 @@ yandexMusic.prototype.initClient = function() {
     self.uid = undefined;
     self.playlists = {};
     self.streamTrack = {};
+    self.trackInfo = {};
+    self.prefetched = null;
+    self.prefetchInFlight = null;
+    self.radioRefillInFlight = '';
+    self.playSeq++;
     if (self.client) delete self.client._yamLikedTrackCache;
     self.browseCache.del('root');
 
@@ -351,6 +369,97 @@ yandexMusic.prototype.removeFromBrowseSources = function () {
     this.commandRouter.volumioRemoveToBrowseSources(this.getI18n('YM'));
 };
 
+// In consume mode MPD is the active service: Volumio builds state with
+// service='mpd' and the stream URL, so both playListManager favourites and
+// core next/previous/seek routing look up the MPD plugin instead of this one.
+// Delegate those calls for YaM streams here, while keeping the original
+// MPD behaviour for other URIs (local files, webradio, other services).
+yandexMusic.prototype.installMpdBridge = function () {
+    var self = this;
+    var mpd = self.mpdPlugin;
+    if (!mpd || mpd._yamMpdBridge) return;
+    var orig = {
+        add: mpd.addToFavourites,
+        remove: mpd.removeFromFavourites,
+        next: mpd.next,
+        previous: mpd.previous
+    };
+
+    mpd.addToFavourites = function (data) {
+        var trackId = self.getTrackIdFromFavourite(data);
+        self.addDiagnosticLog('mpd favourite hook', { method: 'add', uri: data && data.uri, trackId: trackId });
+        if (trackId) {
+            return self.setTrackFavourite(data, true);
+        }
+        if (typeof orig.add === 'function') {
+            return orig.add.call(this, data);
+        }
+        return self.commandRouter.playListManager.commonAddToPlaylist(
+            '/data/favourites/', 'favourites', (data && data.service) || 'mpd', data && data.uri
+        );
+    };
+
+    mpd.removeFromFavourites = function (data) {
+        var trackId = self.getTrackIdFromFavourite(data);
+        self.addDiagnosticLog('mpd favourite hook', { method: 'remove', uri: data && data.uri, trackId: trackId });
+        if (trackId) {
+            return self.setTrackFavourite(data, false);
+        }
+        if (typeof orig.remove === 'function') {
+            return orig.remove.call(this, data);
+        }
+        return libQ.resolve();
+    };
+
+    mpd.next = function () {
+        if (self.isYamPlaybackActive()) {
+            return self.next();
+        }
+        if (typeof orig.next === 'function') {
+            return orig.next.apply(this, arguments);
+        }
+        return libQ.resolve();
+    };
+
+    mpd.previous = function () {
+        if (self.isYamPlaybackActive()) {
+            return self.previous();
+        }
+        if (typeof orig.previous === 'function') {
+            return orig.previous.apply(this, arguments);
+        }
+        return libQ.resolve();
+    };
+
+    mpd._yamMpdBridge = orig;
+    self.addDiagnosticLog('mpd bridge installed', {});
+};
+
+yandexMusic.prototype.removeMpdBridge = function () {
+    var self = this;
+    var mpd = self.mpdPlugin;
+    if (!mpd || !mpd._yamMpdBridge) return;
+    var orig = mpd._yamMpdBridge;
+    ['addToFavourites:add', 'removeFromFavourites:remove', 'next:next', 'previous:previous'].forEach(function (pair) {
+        var target = pair.split(':')[0];
+        var key = pair.split(':')[1];
+        if (typeof orig[key] === 'function') {
+            mpd[target] = orig[key];
+        } else {
+            delete mpd[target];
+        }
+    });
+    delete mpd._yamMpdBridge;
+    self.addDiagnosticLog('mpd bridge removed', {});
+};
+
+yandexMusic.prototype.isYamPlaybackActive = function () {
+    if (this.lastPlaybackState) {
+        return !!this.resolveTrackInfoFromState(this.lastPlaybackState);
+    }
+    return !!(this.current_track && this.current_track.track_id);
+};
+
 // Volumio sends either the queue item uri (yam/track/<id>) or the actual
 // stream URL from MPD state. Normalize both to the numeric Yandex track id.
 yandexMusic.prototype.getTrackIdFromFavourite = function (data) {
@@ -365,15 +474,35 @@ yandexMusic.prototype.getTrackIdFromFavourite = function (data) {
     return null;
 };
 
-yandexMusic.prototype.rememberStreamTrack = function (streamUri, trackId) {
+yandexMusic.prototype.rememberStreamTrack = function (streamUri, trackId, track) {
     var self = this;
     if (!streamUri || !trackId) return;
-    var baseId = String(trackId).split('@')[0].split(':')[0];
+    var fullId = String(trackId);
+    var baseId = fullId.split('@')[0].split(':')[0];
     if (!baseId) return;
     self.streamTrack[streamUri] = baseId;
     var keys = Object.keys(self.streamTrack);
     if (keys.length > 200) {
         delete self.streamTrack[keys[0]];
+    }
+    if (track) {
+        var ids = fullId.split('@');
+        var snapshot = {
+            uri: track.uri || ('yam/track/' + fullId),
+            track_id: fullId,
+            playlist_id: ids.length > 1 ? ids[1] : '',
+            title: track.title || track.name || '',
+            artist: track.artist || '',
+            album: track.album || '',
+            duration: track.duration || 0,
+            streamUri: streamUri
+        };
+        self.trackInfo[streamUri] = snapshot;
+        if (track.uri) self.trackInfo[track.uri] = snapshot;
+        var infoKeys = Object.keys(self.trackInfo);
+        while (infoKeys.length > 400) {
+            delete self.trackInfo[infoKeys.shift()];
+        }
     }
 };
 
@@ -409,6 +538,8 @@ yandexMusic.prototype.setTrackFavourite = function (data, liked) {
             if (likesPlaylist) {
                 likesPlaylist.tracks = [];
             }
+            self.favouriteOverride = { trackId: trackId, liked: !!liked, at: Date.now() };
+            self.favouriteRefreshSeq++;
             self.addDiagnosticLog('favourite sent', { trackId: trackId, liked: liked });
             if (typeof self.commandRouter.emitFavourites === 'function') {
                 self.commandRouter.emitFavourites({
@@ -419,7 +550,7 @@ yandexMusic.prototype.setTrackFavourite = function (data, liked) {
             }
             self.commandRouter.pushToastMessage('success', self.getI18n('YAM_ACCOUNT'), self.getI18n(liked ? 'LIKE_SENT' : 'LIKE_REMOVED'));
         });
-    }).catch(function (err) {
+    }).fail(function (err) {
         self.addDiagnosticLog('favourite failed', { trackId: trackId, message: err && err.message });
         self.commandRouter.pushToastMessage('error', self.getI18n('YAM_ACCOUNT'), self.getI18n('LIKE_FAILED'));
         throw err;
@@ -453,6 +584,8 @@ yandexMusic.prototype.handleBrowseUri = function (curUri) {
             response = self.browseArtist(uriParts.pop());
         } else if (curUri.startsWith('yam/album/')) {
             response = self.browseAlbum(uriParts.pop());
+        } else if (curUri.startsWith('yam/genre/')) {
+            response = self.browseGenre(uriParts.pop());
         } else {
             response = libQ.reject();
         }
@@ -590,6 +723,12 @@ yandexMusic.prototype.listRoot = function () {
                     "title": self.getI18n('MY_MORE_PLAYLISTS'),
                     "items": []
                 },
+                {
+                    "availableListViews": ["grid", "list"],
+                    "type": "title",
+                    "title": self.getI18n('MY_GENRES'),
+                    "items": []
+                },
             ]
         }
     };
@@ -678,22 +817,56 @@ yandexMusic.prototype.listRoot = function () {
                 accepted: acceptedPlaylists.slice(0, 10)
             });
         } else self.addDiagnosticLog('playlists block missing from landing response');
-        // Radio dashboard
+        // Radio dashboard + genres (both optional: a failure must not break root)
+        var pending = 2;
+        var finish = function () {
+            if (--pending === 0) defer.resolve(response);
+        };
         self.client.rotor.getRotorStationsDashboard().then(function (resp) {
-            var blocks = resp.result.stations.map(function (x) { return p.stationToRadio(x.station); });
-            for (var i = 0; i < blocks.length; ++i) {
-                self.titles[blocks[i].id] = blocks[i].title;
-                response.navigation.lists[0].items.push(blocks[i]);
+            try {
+                var blocks = resp.result.stations.map(function (x) { return p.stationToRadio(x.station); });
+                for (var i = 0; i < blocks.length; ++i) {
+                    self.titles[blocks[i].id] = blocks[i].title;
+                    response.navigation.lists[0].items.push(blocks[i]);
+                }
+            } catch (err) {
+                self.addDiagnosticLog('rotor dashboard mapping failed', { message: err && err.message ? err.message : String(err) });
             }
-            defer.resolve(response);
-        }).catch(function (err) {
-            defer.resolve(response);
+            finish();
+        }, function (err) {
+            self.addDiagnosticLog('rotor dashboard failed', { message: err && err.message ? err.message : String(err) });
+            finish();
         });
+        self.fillGenreList(response).then(function () { finish(); }, function () { finish(); });
     }).catch(function (err) {
         self.addDiagnosticLog('landing request failed', { message: err && err.message, status: err && err.status, error: String(err) });
         defer.reject(new Error());
     });
 
+    return defer.promise;
+};
+
+yandexMusic.prototype.fillGenreList = function (response) {
+    var self = this;
+    var defer = libQ.defer();
+    self.client.default.getGenres().then(function (resp) {
+        var p = new playlist(self.client, self.uid);
+        var genres = (resp && resp.result) || [];
+        var items = [];
+        for (var i = 0; i < genres.length; ++i) {
+            var g = genres[i];
+            if (!g || !g.id || g.id === 'all' || g.showInMenu === false) continue;
+            self.genreTitles[g.id] = g.title;
+            items.push(p.genreToFolder(g));
+        }
+        if (response.navigation.lists[6]) {
+            response.navigation.lists[6].items = items;
+        }
+        defer.resolve(response);
+    }, function (err) {
+        self.addDiagnosticLog('genres request failed', { message: err && err.message ? err.message : String(err) });
+        defer.resolve(response);
+    });
     return defer.promise;
 };
 
@@ -871,150 +1044,367 @@ yandexMusic.prototype.browseAlbum = function (playlist_id) {
     return defer.promise;
 };
 
-yandexMusic.prototype.onTrackChanging = function(track) {
+// Resolve what is actually playing from the core state. streamTrack/trackInfo
+// gives the track for the proxy/stream URL; transient non-consume states use
+// yam/track/<id>. This is the only place current_track is changed.
+yandexMusic.prototype.browseGenre = function (genre_id) {
     var self = this;
+    var defer = libQ.defer();
 
-    var now = new Date().getTime();
-
-    if (self.current_track) {
-        var p = self.playlists[self.current_track.playlist_id];
-        if (p && p.type == 'radio') {
-            var played = (now - self.current_track.start) / 1000;
-            var is_finished = Math.abs(played - self.current_track.duration) < 8;
-            p.onEndTrack(self.current_track.track_id, played, is_finished).then(function () {
-                p.fetch().then(function (tracks) {
-                    if (p.new_tracks.length > 0) {
-                        self.addDiagnosticLog('radio queue add', { station: p.playlist_id, count: p.new_tracks.length });
+    self.client.tags.getPlaylistsIdsByTag(genre_id).then(function (resp) {
+        var result = (resp && resp.result) || {};
+        var title = (result.tag && result.tag.name) || self.genreTitles[genre_id] || genre_id;
+        var ids = Array.isArray(result.ids) ? result.ids.slice(0, 40) : [];
+        var response = {
+            navigation: {
+                lists: [
+                    {
+                        "availableListViews": ["grid", "list"],
+                        "type": "title",
+                        "title": title,
+                        "items": []
                     }
-                    for (var i = 0; i < p.new_tracks.length; ++i) {
-                        self.commandRouter.addQueueItems([{
-                            uri: p.new_tracks[i].uri,
-                            service: 'yam',
-                        }]);
-                    }
-                }).fail(function (err) {
-                });
-            });
+                ]
+            }
+        };
+        if (!ids.length) {
+            defer.resolve(response);
+            return;
         }
-    };
+        var playlistIds = ids.map(function (id) { return id.uid + ':' + id.kind; });
+        self.client.playlists.getPlaylistsByIds({ playlistIds: playlistIds }).then(function (pResp) {
+            var res = (pResp && pResp.result) || {};
+            var playlists = Array.isArray(res) ? res : (res.playlists || []);
+            var p = new playlist(self.client, self.uid);
+            for (var i = 0; i < playlists.length; ++i) {
+                var pl = playlists[i];
+                if (!pl || pl.uid === undefined || pl.kind === undefined) continue;
+                var item = p.landingToPlaylist(pl);
+                self.titles[item.id] = item.title;
+                response.navigation.lists[0].items.push(item);
+            }
+            defer.resolve(response);
+        }, function (err) {
+            self.addDiagnosticLog('genre playlists failed', {
+                genre: genre_id, message: err && err.message ? err.message : String(err)
+            });
+            defer.resolve(response);
+        });
+    }, function (err) {
+        self.addDiagnosticLog('genre tag failed', { genre: genre_id, message: err && err.message ? err.message : String(err) });
+        defer.reject(new Error());
+    });
 
-    var track_id = track.uri.split('/').pop();
-    var ids = track_id.split('@');
-    var playlist_id = (ids.length > 0) ? ids[1] : '';
-
-    self.current_track = Object.assign({}, track);
-    self.current_track.track_id = track_id;
-    self.current_track.playlist_id = playlist_id;
-    self.current_track.start = now;
+    return defer.promise;
 };
 
-yandexMusic.prototype.onTrackChanged = function() {
+yandexMusic.prototype.resolveTrackInfoFromState = function (state) {
     var self = this;
+    if (!state || typeof state.uri != 'string' || !state.uri) return null;
+    var info = self.trackInfo[state.uri];
+    if (info) {
+        if (!info.streamUri && /^https?:\/\//.test(state.uri)) info.streamUri = state.uri;
+        return info;
+    }
+    var match = state.uri.match(/^yam\/track\/([^/?#]+)/);
+    if (!match) return null;
+    var raw = match[1];
+    var ids = raw.split('@');
+    return {
+        uri: state.uri,
+        track_id: raw,
+        playlist_id: ids.length > 1 ? ids[1] : '',
+        title: state.title || '',
+        artist: state.artist || '',
+        album: state.album || '',
+        duration: state.duration || 0,
+        streamUri: ''
+    };
+};
 
-    if (self.current_track && self.current_track.track_id && self.current_track.playlist_id) {
+yandexMusic.prototype.endPlayingTrack = function (now) {
+    var self = this;
+    var prev = self.current_track;
+    if (!prev) return;
+    var p = self.playlists[prev.playlist_id];
+    if (p && p.type == 'radio') {
+        var played = Math.max(0, (now - (prev.start || now)) / 1000);
+        var is_finished = prev.duration ? Math.abs(played - prev.duration) < 8 : false;
+        p.onEndTrack(prev.track_id, played, is_finished).then(null, function (err) {
+            if (self.logger && self.logger.warn) {
+                self.logger.warn('radio end feedback failed: ' + (err && err.message ? err.message : err));
+            }
+        });
+    }
+};
+
+yandexMusic.prototype.radioQueueRemaining = function (playlist_id) {
+    var self = this;
+    var sm = self.commandRouter.stateMachine;
+    if (!sm || typeof sm.getQueue !== 'function') return 0;
+    var queue = sm.getQueue() || [];
+    var pos = sm.currentPosition || 0;
+    var suffix = '@' + playlist_id;
+    var count = 0;
+    for (var i = pos + 1; i < queue.length; ++i) {
+        var uri = queue[i] && queue[i].uri;
+        if (uri && uri.indexOf(suffix) !== -1) count++;
+    }
+    return count;
+};
+
+yandexMusic.prototype.refillRadio = function (playlist_id) {
+    var self = this;
+    var p = self.playlists[playlist_id];
+    if (!p || p.type != 'radio') return;
+    if (self.radioRefillInFlight === playlist_id) return;
+    if (self.radioQueueRemaining(playlist_id) >= 5) return;
+
+    self.radioRefillInFlight = playlist_id;
+    var release = function () {
+        if (self.radioRefillInFlight === playlist_id) self.radioRefillInFlight = '';
+    };
+
+    p.fetch().then(function () {
+        // Do not append tracks from a station the user already left.
+        if (!self.current_track || self.current_track.playlist_id !== playlist_id) {
+            release();
+            return;
+        }
+        var newTracks = (p.new_tracks || []).slice();
+        if (!newTracks.length) {
+            release();
+            return;
+        }
+        self.addDiagnosticLog('radio queue add', { station: playlist_id, count: newTracks.length });
+        return self.commandRouter.addQueueItems(newTracks.map(function (t) {
+            return { uri: t.uri, service: 'yam' };
+        })).then(function () {
+            release();
+        });
+    }).then(null, function (err) {
+        release();
+        self.addDiagnosticLog('radio refill failed', { station: playlist_id, message: err && err.message ? err.message : String(err) });
+    });
+};
+
+yandexMusic.prototype.syncPlayingTrack = function (state) {
+    var self = this;
+    if (!state) return;
+    var info = self.resolveTrackInfoFromState(state);
+    if (!info) return;
+
+    var cur = self.current_track;
+    if (cur && info.track_id === cur.track_id) {
+        // Transient yam/track state vs stream URL for the same track: not a change.
+        if (!info.streamUri || !cur.streamUri || info.streamUri === cur.streamUri) {
+            if (!cur.streamUri && info.streamUri) cur.streamUri = info.streamUri;
+            return;
+        }
+    }
+
+    var now = Date.now();
+    self.endPlayingTrack(now);
+    // A new actual playback epoch invalidates any pending prefetch/URL fetch.
+    self.playSeq++;
+    self.prefetched = null;
+    self.prefetchInFlight = null;
+    self.current_track = Object.assign({}, info, { start: now });
+    self.addDiagnosticLog('playing track', {
+        track: self.current_track.track_id,
+        playlist: self.current_track.playlist_id,
+        position: self.commandRouter.stateMachine ? self.commandRouter.stateMachine.currentPosition : undefined,
+        source: info.streamUri ? 'stream' : 'uri'
+    });
+
+    if (self.current_track.playlist_id) {
         var p = self.playlists[self.current_track.playlist_id];
         if (p && p.type == 'radio') {
-            p.onStartTrack(self.current_track.track_id);
+            p.onStartTrack(self.current_track.track_id).then(null, function (err) {
+                if (self.logger && self.logger.warn) {
+                    self.logger.warn('radio start feedback failed: ' + (err && err.message ? err.message : err));
+                }
+            });
+            self.refillRadio(self.current_track.playlist_id);
         }
     }
 };
 
-// Define a method to clear, add, and play an array of tracks
+// Define a method to clear, add, and play a track
 yandexMusic.prototype.clearAddPlayTrack = function(track) {
     var self = this;
-
-    self.onTrackChanging(track);
+    var seq = ++self.playSeq;
+    self.prefetched = null;
+    self.prefetchInFlight = null;
 
     var track_id = track.uri.split('/').pop();
-    var ids = track_id.split('@');
-    var playlist_id = (ids.length > 0) ? ids[1] : '';
     var track_uri;
 
     self.positionAtPrefetch = -1;
+    var stale = function () { return seq !== self.playSeq; };
 
     return self.mpdPlugin.sendMpdCommand('stop', [])
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
             return self.mpdPlugin.sendMpdCommand('clear', []);
         })
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
             return getTrackUrl(self.client, track_id, self.hq, self.logger, self.proxy.port);
         })
         .then(function (data) {
+            if (stale()) return libQ.reject({ stale: true });
             track_uri = data.uri;
             track.codec = data.codec;
             track.bitrate = data.bitrate;
-            self.rememberStreamTrack(data.uri, track_id);
+            self.rememberStreamTrack(data.uri, track_id, track);
             self.addDiagnosticLog('clearAddPlayTrack', { track: track_id, codec: data.codec, bitrate: data.bitrate, quality: data.quality, ext: data.ext });
             return self.mpdPlugin.sendMpdCommand('addid "' + track_uri + '"', []);
         })
         .then(function (resp)  {
-            if (resp && typeof resp.Id != undefined) {
+            if (stale()) return libQ.reject({ stale: true });
+            if (resp && resp.Id !== undefined) {
                 var cmds = [
                     {command: 'addtagid', parameters: [resp.Id, 'title', track.title]},
                     {command: 'addtagid', parameters: [resp.Id, 'album', track.album]},
                     {command: 'addtagid', parameters: [resp.Id, 'artist', track.artist]}
                 ];
                 return self.mpdPlugin.sendMpdCommandArray(cmds);
-            } else {
-                return libQ.resolve();
             }
+            return libQ.resolve();
         })
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
             return self.logMpdPlaylist();
         })
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
             self.commandRouter.stateMachine.setConsumeUpdateService('mpd');
             return self.mpdPlugin.sendMpdCommand('play', []);
         })
         .then(function () {
-            self.onTrackChanged();
             return libQ.resolve();
+        })
+        .fail(function (err) {
+            if (err && err.stale) return libQ.resolve();
+            throw err;
         });
 };
 
-// Prefetch for gapless Playback
+// Prefetch the next track for gapless playback. It must never change the
+// currently playing track or add a stale stream after a skip/clear.
 yandexMusic.prototype.prefetch = function(track) {
     var self = this;
-
-    self.onTrackChanging(track);
-
+    var seq = self.playSeq;
     var track_id = track.uri.split('/').pop();
 
+    if (self.prefetched && self.prefetched.seq === seq && self.prefetched.trackUri === track.uri) {
+        self.addDiagnosticLog('prefetch skipped', { track: track_id, reason: 'already prefetched' });
+        return libQ.resolve();
+    }
+    if (self.prefetchInFlight && self.prefetchInFlight.seq === seq && self.prefetchInFlight.trackUri === track.uri) {
+        return libQ.resolve();
+    }
+
+    var token = {};
+    self.prefetchInFlight = { trackUri: track.uri, seq: seq, token: token };
     self.positionAtPrefetch = self.commandRouter.stateMachine.currentPosition;
+
+    var stale = function () {
+        return seq !== self.playSeq || !self.prefetchInFlight || self.prefetchInFlight.token !== token;
+    };
 
     return getTrackUrl(self.client, track_id, self.hq, self.logger, self.proxy.port)
         .then(function (data) {
-            self.rememberStreamTrack(data.uri, track_id);
+            if (stale()) return libQ.reject({ stale: true });
+            self.rememberStreamTrack(data.uri, track_id, track);
             self.addDiagnosticLog('prefetch', { track: track_id, uri: data.uri, positionAtPrefetch: self.positionAtPrefetch });
-            return self.mpdPlugin.sendMpdCommand('addid "' + data.uri + '"', [])
+            return self.mpdPlugin.sendMpdCommand('addid "' + data.uri + '"', []).then(function (resp) {
+                return { data: data, resp: resp };
+            });
         })
-        .then(function (resp)  {
-            if (resp && typeof resp.Id != undefined) {
+        .then(function (result) {
+            if (stale()) return libQ.reject({ stale: true });
+            self.prefetched = { trackUri: track.uri, streamUri: result.data.uri, seq: seq };
+            if (result.resp && result.resp.Id !== undefined) {
                 var cmds = [
-                    {command: 'addtagid', parameters: [resp.Id, 'title', track.title]},
-                    {command: 'addtagid', parameters: [resp.Id, 'album', track.album]},
-                    {command: 'addtagid', parameters: [resp.Id, 'artist', track.artist]}
+                    {command: 'addtagid', parameters: [result.resp.Id, 'title', track.title]},
+                    {command: 'addtagid', parameters: [result.resp.Id, 'album', track.album]},
+                    {command: 'addtagid', parameters: [result.resp.Id, 'artist', track.artist]}
                 ];
                 return self.mpdPlugin.sendMpdCommandArray(cmds);
-            } else {
-                return libQ.resolve();
             }
+            return libQ.resolve();
         })
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
             return self.logMpdPlaylist();
         })
         .then(function () {
+            if (stale()) return libQ.reject({ stale: true });
+            self.prefetchInFlight = null;
             return self.mpdPlugin.sendMpdCommand('consume 1', []);
         })
         .then(function () {
-            self.onTrackChanged();
             return libQ.resolve();
+        }, function (err) {
+            if (self.prefetchInFlight && self.prefetchInFlight.token === token) {
+                self.prefetchInFlight = null;
+            }
+            if (err && err.stale) return libQ.resolve();
+            throw err;
         });
-}
+};
+
+yandexMusic.prototype.emitCurrentTrackFavourite = function (trackId, favourite, seq, uri) {
+    var self = this;
+    if (typeof self.commandRouter.emitFavourites !== 'function') return;
+    var timer = setTimeout(function () {
+        if (seq !== self.favouriteRefreshSeq) return;
+        self.commandRouter.emitFavourites({
+            service: 'yam',
+            uri: uri,
+            favourite: !!favourite
+        });
+    }, 150);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+};
+
+// Core's checkFavourites() overrides the heart after every pushState using the
+// local Volumio favourites DB. Re-emit the Yandex account state just after it.
+yandexMusic.prototype.refreshCurrentTrackFavourite = function (state) {
+    var self = this;
+    if (!state || typeof state.uri != 'string') return;
+    var trackId = self.getTrackIdFromFavourite({ uri: state.uri });
+    if (!trackId || !self.uid || !self.client) return;
+
+    var seq = ++self.favouriteRefreshSeq;
+    var override = self.favouriteOverride;
+    if (override && override.trackId === trackId && Date.now() - override.at < 10000) {
+        self.emitCurrentTrackFavourite(trackId, override.liked, seq, state.uri);
+        return;
+    }
+
+    var likes = new playlist(self.client, self.uid);
+    likes.getLikedTrackIds().then(function (ids) {
+        if (seq !== self.favouriteRefreshSeq) return;
+        var liked = !!ids[trackId];
+        self.favouriteOverride = { trackId: trackId, liked: liked, at: Date.now() };
+        self.emitCurrentTrackFavourite(trackId, liked, seq, state.uri);
+    }).fail(function (err) {
+        if (self.logger && self.logger.warn) {
+            self.logger.warn('Unable to check Yandex Music like state: ' + (err && err.message ? err.message : err));
+        }
+    });
+};
 
 // volumioPushState callback
 yandexMusic.prototype.onPushState = function (state) {
     var self = this;
+
+    if (state && typeof state === 'object') {
+        self.lastPlaybackState = state;
+    }
 
     // Volumio 3 increasePlaybackTimer set isConsume to false,
     // and prefetched track does not display metadata
@@ -1028,7 +1418,9 @@ yandexMusic.prototype.onPushState = function (state) {
     if (state && state.service == 'yam') {
         self.addDiagnosticLog('pushState', { uri: state.uri, position: self.commandRouter.stateMachine.currentPosition });
     }
-}
+    self.syncPlayingTrack(state);
+    self.refreshCurrentTrackFavourite(state);
+};
 
 // Seek
 yandexMusic.prototype.seek = function (timepos) {
@@ -1064,29 +1456,31 @@ yandexMusic.prototype.resume = function () {
 // Next
 yandexMusic.prototype.next = function() {
     var self = this;
-    var pos = self.commandRouter.stateMachine.currentPosition;
+    var sm = self.commandRouter.stateMachine;
+    var pos = sm.currentPosition;
+    var queue = sm.getQueue() || [];
 
-    // MPD holds only [current, prefetched next]; when it has no next item the core queue decides.
-    self.addDiagnosticLog('next called', { position: pos, mpdItems: self.mpdPlaylistCount, queue: self.commandRouter.stateMachine.getQueue().length });
-    if (self.mpdPlaylistCount > 1) {
-        self.commandRouter.stateMachine.setConsumeUpdateService('mpd');
-        return self.mpdPlugin.next();
+    // Always advance the core queue: MPD only holds current + prefetched
+    // item(s), so MPD `next` would desync the queue and the UI order.
+    self.addDiagnosticLog('next called', { position: pos, queue: queue.length, mpdItems: self.mpdPlaylistCount });
+    if (pos + 1 < queue.length) {
+        return sm.play(pos + 1);
     }
-    return self.commandRouter.stateMachine.play(pos + 1);
+    return libQ.resolve();
 }
 
 // Previous
 yandexMusic.prototype.previous = function() {
     var self = this;
-    var pos = self.commandRouter.stateMachine.currentPosition;
+    var sm = self.commandRouter.stateMachine;
+    var pos = sm.currentPosition;
 
-    // MPD playlist is cleared on every track, so going back has to come from the core queue.
-    self.addDiagnosticLog('previous called', { position: pos, queue: self.commandRouter.stateMachine.getQueue().length });
+    // MPD playlist is cleared/consumed on every track, so going back has to come from the core queue.
+    self.addDiagnosticLog('previous called', { position: pos, queue: (sm.getQueue() || []).length });
     if (pos > 0) {
-        return self.commandRouter.stateMachine.play(pos - 1);
+        return sm.play(pos - 1);
     }
-    self.commandRouter.stateMachine.setConsumeUpdateService('mpd');
-    return self.mpdPlugin.previous();
+    return self.mpdPlugin.seek(0);
 }
 
 // Get state
