@@ -682,6 +682,12 @@ yandexMusic.prototype.listRoot = function () {
                     ]
                 },
                 {
+                    "availableListViews": ["grid"],
+                    "type": "title",
+                    "title": self.getI18n('MY_GENRES'),
+                    "items": []
+                },
+                {
                     "availableListViews": [
                         "grid","list"
                     ],
@@ -723,12 +729,6 @@ yandexMusic.prototype.listRoot = function () {
                     "title": self.getI18n('MY_MORE_PLAYLISTS'),
                     "items": []
                 },
-                {
-                    "availableListViews": ["grid", "list"],
-                    "type": "title",
-                    "title": self.getI18n('MY_GENRES'),
-                    "items": []
-                },
             ]
         }
     };
@@ -754,7 +754,7 @@ yandexMusic.prototype.listRoot = function () {
             var blocks = block.entities.map(function (x) { return p.landingToPlaylist(x.data.data); });
             for (var i = 0; i < blocks.length; ++i) {
                 self.titles[blocks[i].id] = blocks[i].title;
-                response.navigation.lists[1].items.push(blocks[i]);
+                response.navigation.lists[2].items.push(blocks[i]);
             }
         }
         // New releases
@@ -762,7 +762,7 @@ yandexMusic.prototype.listRoot = function () {
         if (block) {
             var blocks = block.entities.map(function (x) { return p.albumToAlbum(x.data); });
             for (var i = 0; i < blocks.length; ++i) {
-                response.navigation.lists[2].items.push(blocks[i]);
+                response.navigation.lists[3].items.push(blocks[i]);
             }
         }
         // Popular playlists
@@ -771,7 +771,7 @@ yandexMusic.prototype.listRoot = function () {
             var blocks = block.entities.map(function (x) { return p.landingToPlaylist(x.data); });
             for (var i = 0; i < blocks.length; ++i) {
                 self.titles[blocks[i].id] = blocks[i].title;
-                response.navigation.lists[3].items.push(blocks[i]);
+                response.navigation.lists[4].items.push(blocks[i]);
             }
         }
         // Recently played
@@ -780,7 +780,7 @@ yandexMusic.prototype.listRoot = function () {
             var albums = block.entities.filter(function (x) { return x.data.context == 'album'; });
             var blocks = albums.map(function (x) { return p.albumToAlbum(x.data.payload); });
             for (var i = 0; i < blocks.length; ++i) {
-                response.navigation.lists[4].items.push(blocks[i]);
+                response.navigation.lists[5].items.push(blocks[i]);
             }
         }
         // This block contains actual playlist objects. Mixes and chart use
@@ -809,7 +809,7 @@ yandexMusic.prototype.listRoot = function () {
                 }
                 var item = p.landingToPlaylist(data);
                 self.titles[item.id] = item.title;
-                response.navigation.lists[5].items.push(item);
+                response.navigation.lists[6].items.push(item);
                 acceptedPlaylists.push({ id: item.id, title: item.title });
             });
             self.addDiagnosticLog('playlists mapping finished', {
@@ -820,7 +820,14 @@ yandexMusic.prototype.listRoot = function () {
         // Radio dashboard + genres (both optional: a failure must not break root)
         var pending = 2;
         var finish = function () {
-            if (--pending === 0) defer.resolve(response);
+            if (--pending === 0) {
+                // Hide sections with no content (e.g. "more playlists" when the
+                // landing response has no such block for the account/region).
+                response.navigation.lists = response.navigation.lists.filter(function (list) {
+                    return list.items && list.items.length > 0;
+                });
+                defer.resolve(response);
+            }
         };
         self.client.rotor.getRotorStationsDashboard().then(function (resp) {
             try {
@@ -859,8 +866,8 @@ yandexMusic.prototype.fillGenreList = function (response) {
             self.genreTitles[g.id] = g.title;
             items.push(p.genreToFolder(g));
         }
-        if (response.navigation.lists[6]) {
-            response.navigation.lists[6].items = items;
+        if (response.navigation.lists[1]) {
+            response.navigation.lists[1].items = items;
         }
         defer.resolve(response);
     }, function (err) {
@@ -1191,6 +1198,9 @@ yandexMusic.prototype.refillRadio = function (playlist_id) {
 yandexMusic.prototype.syncPlayingTrack = function (state) {
     var self = this;
     if (!state) return;
+    // Core stop/queue-change pushStates still carry a queue uri; they are not
+    // actual track starts and must not invalidate an in-flight clearAddPlayTrack.
+    if (state.status && state.status !== 'play' && state.status !== 'pause') return;
     var info = self.resolveTrackInfoFromState(state);
     if (!info) return;
 
