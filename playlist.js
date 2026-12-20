@@ -15,6 +15,8 @@ function Playlist(client, user_id, playlist_id, type, logger) {
     self.tracks = [];
     self.batch_id = 0;
     self.new_tracks = [];
+    self.lastRadioQueue = '';
+    self.radioStarted = false;
 };
 
 // Cache the likes library briefly so every browse result can carry the
@@ -237,33 +239,96 @@ Playlist.prototype.fetch = function() {
     return libQ.reject(new Error('unknown_type'));
 };
 
-Playlist.prototype.fetchRadio = function() {
+// Merge one or more rotor responses into self.tracks. Duplicates are dropped
+// because a station may return overlapping tracks between batches.
+Playlist.prototype.ingestStationResponses = function(responses) {
     var self = this;
-    var defer = libQ.defer();
+    var newTracks = [];
+    var lastQueue = '';
 
+    for (var r = 0; r < responses.length; ++r) {
+        var result = (responses[r] && responses[r].result) || {};
+        if (r === 0 && result.batchId) self.batch_id = result.batchId;
+        var sequence = Array.isArray(result.sequence) ? result.sequence : [];
+        if (sequence.length) {
+            var lastTrack = sequence[sequence.length - 1].track;
+            if (lastTrack) {
+                var lastId = lastTrack.realId || lastTrack.id;
+                if (lastId !== undefined && lastId !== null) lastQueue = String(lastId);
+            }
+        }
+        for (var i = 0; i < sequence.length; ++i) {
+            var song = self.trackToSong(sequence[i].track, false, false, self.playlist_id);
+            var exists = self.tracks.some(function (x) { return x.uri === song.uri; });
+            if (!exists) {
+                self.tracks.push(song);
+                newTracks.push(song);
+            }
+        }
+    }
+    if (lastQueue) self.lastRadioQueue = lastQueue;
+    self.new_tracks = newTracks;
+    return self.tracks;
+};
+
+Playlist.prototype.runRadioStarted = function (callback) {
+    var self = this;
+    if (self.radioStarted) {
+        callback();
+        return;
+    }
+    self.radioStarted = true;
     self.client.rotor.sendStationFeedback(self.playlist_id, {
         type: 'radioStarted',
         timestamp: new Date().toISOString(),
         from: 'YandexMusicDesktopAppWindows'
-    }, self.batch_id).then(function (resp) {
-        self.client.rotor.getStationTracks(self.playlist_id, true).then(function (resp) {
-            self.batch_id = resp.result.batchId;
-            var tracks = resp.result.sequence.map(function (x) { return self.trackToSong(x.track, false, false, self.playlist_id); });
-            self.new_tracks = [];
-            for (var i = 0; i < tracks.length; ++i) {
-                var new_track = tracks[i];
-                var track = self.tracks.find(function (x) { return x.uri == new_track.uri; });
-                if (!track) {
-                    self.tracks.push(new_track);
-                    self.new_tracks.push(new_track);
-                }
-            }
-            defer.resolve(self.tracks);
-        }).catch(function (err) {
+    }, self.batch_id || undefined).then(callback, callback);
+};
+
+// One batch (5 tracks) for playback refill.
+Playlist.prototype.fetchRadio = function() {
+    var self = this;
+    var defer = libQ.defer();
+
+    self.runRadioStarted(function () {
+        self.client.rotor.getStationTracks(self.playlist_id, true, self.lastRadioQueue || undefined).then(function (resp) {
+            defer.resolve(self.ingestStationResponses([resp]));
+        }, function (err) {
             defer.reject(new Error(err));
         });
-    }).catch(function (err) {
-        defer.reject(new Error(err));
+    });
+
+    return defer.promise;
+};
+
+// Radio station browse page: one rotor call returns only 5 tracks, so fire
+// several batches in parallel and show the deduplicated pool (scrollable).
+Playlist.prototype.fetchRadioPool = function (batchCount) {
+    var self = this;
+    var defer = libQ.defer();
+    var n = Math.max(1, batchCount || 10);
+
+    self.runRadioStarted(function () {
+        var responses = new Array(n);
+        var pending = n;
+        var failed = false;
+        var queue = self.lastRadioQueue || undefined;
+
+        for (var i = 0; i < n; ++i) {
+            (function (idx) {
+                self.client.rotor.getStationTracks(self.playlist_id, true, queue).then(function (resp) {
+                    responses[idx] = resp;
+                    if (--pending === 0 && !failed) {
+                        defer.resolve(self.ingestStationResponses(responses));
+                    }
+                }, function (err) {
+                    if (!failed) {
+                        failed = true;
+                        defer.reject(new Error(err));
+                    }
+                });
+            })(i);
+        }
     });
 
     return defer.promise;

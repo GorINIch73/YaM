@@ -47,6 +47,7 @@ function yandexMusic(context) {
     self.radioRefillInFlight = '';
     self.lastPlaybackState = null;
     self.genreTitles = {};
+    self.homeCatalog = null;
     self.favouriteOverride = null;
     self.favouriteRefreshSeq = 0;
 
@@ -577,6 +578,17 @@ yandexMusic.prototype.handleBrowseUri = function (curUri) {
             response = self.browseRoot();
         } else if (curUri == 'yam/myplaylists') {
             response = self.browseMyPlaylists();
+        } else if (curUri == 'yam/customize') {
+            response = self.browseCustomize();
+        } else if (curUri.startsWith('yam/customize/toggle/')) {
+            var encodedTile = curUri.slice('yam/customize/toggle/'.length);
+            var tileUri;
+            try {
+                tileUri = decodeURIComponent(encodedTile);
+            } catch (e) {
+                tileUri = encodedTile;
+            }
+            response = self.toggleHomePin(tileUri);
         } else if (curUri.startsWith('yam/radio/')) {
             response = self.browseRadio(uriParts.pop());
         } else if (curUri.startsWith('yam/playlist/')) {
@@ -662,9 +674,286 @@ yandexMusic.prototype.browseRoot = function () {
     return defer.promise;
 };
 
+yandexMusic.prototype.getHomePins = function () {
+    var self = this;
+    if (!self.config) return null;
+    var raw = self.config.get('homeTiles');
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (Array.isArray(raw)) return raw;
+    try {
+        var parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : null;
+    } catch (e) {
+        return null;
+    }
+};
+
+yandexMusic.prototype.saveHomePins = function (pins) {
+    var self = this;
+    if (self.config) self.config.set('homeTiles', JSON.stringify(pins || []));
+};
+
+yandexMusic.prototype.emptyHomeCatalog = function () {
+    return { radio: [], genres: [], selected: [], newReleases: [], popular: [], recent: [] };
+};
+
+yandexMusic.prototype.findHomeCatalogItem = function (catalog, uri) {
+    if (!catalog || !uri) return null;
+    var groups = ['radio', 'genres', 'selected', 'newReleases', 'popular', 'recent'];
+    for (var g = 0; g < groups.length; ++g) {
+        var list = catalog[groups[g]] || [];
+        for (var i = 0; i < list.length; ++i) {
+            if (list[i] && list[i].uri === uri) return list[i];
+        }
+    }
+    return null;
+};
+
+yandexMusic.prototype.homePinSnapshot = function (item) {
+    var title = item.title || item.name || '';
+    return {
+        id: item.id || item.uri,
+        service: 'yam',
+        type: item.type || 'folder',
+        name: item.name || title,
+        title: title,
+        artist: item.artist || '',
+        album: item.album || '',
+        albumart: item.albumart || '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: item.uri
+    };
+};
+
+yandexMusic.prototype.getHomePinItems = function (catalog) {
+    var self = this;
+    var saved = self.getHomePins();
+    var result = [];
+    if (saved === null) {
+        // Keep the default station tiles until the user customizes the list.
+        ['yam/radio/genre:jazz', 'yam/radio/genre:pop', 'yam/radio/genre:allrock'].forEach(function (uri) {
+            var item = self.findHomeCatalogItem(catalog, uri);
+            if (item) result.push(self.homePinSnapshot(item));
+        });
+        return result;
+    }
+    saved.forEach(function (pin) {
+        if (!pin || !pin.uri) return;
+        var item = self.findHomeCatalogItem(catalog, pin.uri) || pin;
+        result.push(self.homePinSnapshot(item));
+    });
+    return result;
+};
+
+yandexMusic.prototype.homeMyWaveTile = function (catalog) {
+    var self = this;
+    var item = self.findHomeCatalogItem(catalog, 'yam/radio/user:onyourwave');
+    if (item) return self.homePinSnapshot(item);
+    return {
+        id: 'user:onyourwave',
+        service: 'yam',
+        type: 'playlist',
+        name: self.getI18n('MY_WAVE'),
+        title: self.getI18n('MY_WAVE'),
+        artist: '',
+        album: '',
+        albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: 'yam/radio/user:onyourwave'
+    };
+};
+
+yandexMusic.prototype.homeCustomizeTile = function () {
+    var self = this;
+    return {
+        id: 'yam:customize',
+        service: 'yam',
+        type: 'folder',
+        name: self.getI18n('CUSTOMIZE_HOME'),
+        title: self.getI18n('CUSTOMIZE_HOME'),
+        artist: '',
+        album: '',
+        albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: 'yam/customize'
+    };
+};
+
+yandexMusic.prototype.buildHomeTiles = function (response) {
+    var self = this;
+    var list0 = response.navigation.lists[0];
+    var items = (list0.items || []).filter(function (x) { return x && x.uri === 'yam/myplaylists'; }).slice(0, 1);
+    if (!items.length) {
+        items.push({
+            service: 'yam',
+            type: 'playlist',
+            title: self.getI18n('MY_PLAYLISTS'),
+            artist: '',
+            album: '',
+            albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+            uri: 'yam/myplaylists'
+        });
+    }
+    items.push(self.homeMyWaveTile(self.homeCatalog));
+
+    var seen = {};
+    items.forEach(function (item) { if (item.uri) seen[item.uri] = true; });
+    ['yam/myplaylists', 'yam/radio/user:onyourwave'].forEach(function (uri) { seen[uri] = true; });
+    self.getHomePinItems(self.homeCatalog).forEach(function (pin) {
+        if (!pin || !pin.uri || seen[pin.uri]) return;
+        seen[pin.uri] = true;
+        items.push(pin);
+    });
+    items.push(self.homeCustomizeTile());
+
+    list0.title = self.getI18n('MY_HOME');
+    list0.items = items;
+};
+
+yandexMusic.prototype.ensureHomeCatalog = function () {
+    var self = this;
+    if (self.homeCatalog) return libQ.resolve(self.homeCatalog);
+    var defer = libQ.defer();
+    self.listRoot().then(function () {
+        defer.resolve(self.homeCatalog || self.emptyHomeCatalog());
+    }).fail(function (err) {
+        defer.reject(err);
+    });
+    return defer.promise;
+};
+
+yandexMusic.prototype.homeToggleEntry = function (item, marker) {
+    var self = this;
+    var title = item.title || item.name || '';
+    return {
+        id: 'pin:' + (item.uri || title),
+        service: 'yam',
+        type: 'folder',
+        name: title,
+        title: (marker || '') + title,
+        artist: item.artist || '',
+        album: '',
+        albumart: item.albumart || '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: 'yam/customize/toggle/' + encodeURIComponent(item.uri || '')
+    };
+};
+
+yandexMusic.prototype.buildCustomizeResponse = function (catalog) {
+    var self = this;
+    catalog = catalog || self.emptyHomeCatalog();
+    var pins = self.getHomePinItems(catalog);
+    var pinnedMap = {};
+    pins.forEach(function (pin) { if (pin.uri) pinnedMap[pin.uri] = true; });
+
+    var lists = [];
+    function addList(title, items) {
+        if (!items || !items.length) return;
+        lists.push({
+            availableListViews: ['list'],
+            type: 'title',
+            title: title,
+            items: items
+        });
+    }
+    function uniqueByUri(items) {
+        var seen = {};
+        return (items || []).filter(function (item) {
+            if (!item || !item.uri || seen[item.uri]) return false;
+            seen[item.uri] = true;
+            return true;
+        });
+    }
+    function mark(items) {
+        return uniqueByUri(items).map(function (item) {
+            return self.homeToggleEntry(item, pinnedMap[item.uri] ? '✓ ' : '');
+        });
+    }
+
+    addList(self.getI18n('OPEN_HOME'), [{
+        service: 'yam',
+        type: 'folder',
+        name: self.getI18n('MY_HOME'),
+        title: self.getI18n('MY_HOME'),
+        artist: '',
+        album: '',
+        albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+        uri: 'yam'
+    }]);
+    addList(self.getI18n('CUSTOMIZE_PINNED'), pins.map(function (pin) {
+        return self.homeToggleEntry(pin, '✕ ');
+    }));
+    var radio = (catalog.radio || []).filter(function (item) {
+        return item && item.uri && item.uri !== 'yam/radio/user:onyourwave';
+    });
+    addList(self.getI18n('CUSTOMIZE_RADIO'), mark(radio));
+    addList(self.getI18n('MY_GENRES'), mark(catalog.genres));
+    addList(self.getI18n('MY_POP_PLAYLISTS'), mark(catalog.popular));
+    addList(self.getI18n('MY_NEW_RELEASES'), mark(catalog.newReleases));
+    addList(self.getI18n('MY_SELECTED'), mark(catalog.selected));
+    addList(self.getI18n('MY_PLAY_CONTEXTS'), mark(catalog.recent));
+
+    return { navigation: { lists: lists } };
+};
+
+yandexMusic.prototype.browseCustomize = function () {
+    var self = this;
+    var defer = libQ.defer();
+    self.ensureHomeCatalog().then(function (catalog) {
+        defer.resolve(self.buildCustomizeResponse(catalog));
+    }, function (err) {
+        defer.reject(new Error(err));
+    });
+    return defer.promise;
+};
+
+yandexMusic.prototype.toggleHomePin = function (uri) {
+    var self = this;
+    var defer = libQ.defer();
+    self.ensureHomeCatalog().then(function (catalog) {
+        var fixed = { 'yam/myplaylists': true, 'yam/radio/user:onyourwave': true };
+        if (fixed[uri]) {
+            defer.resolve(self.buildCustomizeResponse(catalog));
+            return;
+        }
+        var pins = self.getHomePinItems(catalog);
+        var idx = -1;
+        for (var i = 0; i < pins.length; ++i) {
+            if (pins[i].uri === uri) { idx = i; break; }
+        }
+        var added = false;
+        if (idx >= 0) {
+            pins.splice(idx, 1);
+        } else {
+            var item = self.findHomeCatalogItem(catalog, uri);
+            if (!item) {
+                defer.reject(new Error('Unknown home tile'));
+                return;
+            }
+            pins.push(self.homePinSnapshot(item));
+            added = true;
+        }
+        var seen = {};
+        var cleaned = [];
+        pins.forEach(function (pin) {
+            if (!pin || !pin.uri || fixed[pin.uri] || seen[pin.uri]) return;
+            seen[pin.uri] = true;
+            cleaned.push(self.homePinSnapshot(pin));
+        });
+        self.saveHomePins(cleaned);
+        if (self.browseCache && self.browseCache.del) self.browseCache.del('root');
+        self.addDiagnosticLog('home tile toggled', { uri: uri, added: added, count: cleaned.length });
+        self.commandRouter.pushToastMessage('success', self.getI18n('YM'), self.getI18n(added ? 'PINNED_HOME_TILE' : 'UNPINNED_HOME_TILE'));
+        var response = self.buildCustomizeResponse(catalog);
+        response.saveInBrowsingHistory = false;
+        defer.resolve(response);
+    }, function (err) {
+        defer.reject(new Error(err));
+    });
+    return defer.promise;
+};
+
 yandexMusic.prototype.listRoot = function () {
     var self = this;
     var defer = libQ.defer();
+    var homeCatalog = self.emptyHomeCatalog();
+    self.homeCatalog = homeCatalog;
 
     var response = {
         navigation: {
@@ -674,7 +963,7 @@ yandexMusic.prototype.listRoot = function () {
                         "grid","list"
                     ],
                     "type": "title",
-                    "title": self.getI18n('MY_WAVE'),
+                    "title": self.getI18n('MY_HOME'),
                     "items": [
                         {
                             service: 'yam',
@@ -761,6 +1050,7 @@ yandexMusic.prototype.listRoot = function () {
             for (var i = 0; i < blocks.length; ++i) {
                 self.titles[blocks[i].id] = blocks[i].title;
                 response.navigation.lists[2].items.push(blocks[i]);
+                homeCatalog.selected.push(blocks[i]);
             }
         }
         // New releases
@@ -769,6 +1059,7 @@ yandexMusic.prototype.listRoot = function () {
             var blocks = block.entities.map(function (x) { return p.albumToAlbum(x.data); });
             for (var i = 0; i < blocks.length; ++i) {
                 response.navigation.lists[3].items.push(blocks[i]);
+                homeCatalog.newReleases.push(blocks[i]);
             }
         }
         // Popular playlists
@@ -778,6 +1069,7 @@ yandexMusic.prototype.listRoot = function () {
             for (var i = 0; i < blocks.length; ++i) {
                 self.titles[blocks[i].id] = blocks[i].title;
                 response.navigation.lists[4].items.push(blocks[i]);
+                homeCatalog.popular.push(blocks[i]);
             }
         }
         // Recently played
@@ -787,6 +1079,7 @@ yandexMusic.prototype.listRoot = function () {
             var blocks = albums.map(function (x) { return p.albumToAlbum(x.data.payload); });
             for (var i = 0; i < blocks.length; ++i) {
                 response.navigation.lists[5].items.push(blocks[i]);
+                homeCatalog.recent.push(blocks[i]);
             }
         }
         // This block contains actual playlist objects. Mixes and chart use
@@ -816,6 +1109,7 @@ yandexMusic.prototype.listRoot = function () {
                 var item = p.landingToPlaylist(data);
                 self.titles[item.id] = item.title;
                 response.navigation.lists[6].items.push(item);
+                homeCatalog.popular.push(item);
                 acceptedPlaylists.push({ id: item.id, title: item.title });
             });
             self.addDiagnosticLog('playlists mapping finished', {
@@ -827,6 +1121,9 @@ yandexMusic.prototype.listRoot = function () {
         var pending = 2;
         var finish = function () {
             if (--pending === 0) {
+                homeCatalog.genres = (response.navigation.lists[1] && response.navigation.lists[1].items)
+                    ? response.navigation.lists[1].items.slice() : [];
+                self.buildHomeTiles(response);
                 // Hide sections with no content (e.g. "more playlists" when the
                 // landing response has no such block for the account/region).
                 response.navigation.lists = response.navigation.lists.filter(function (list) {
@@ -840,7 +1137,7 @@ yandexMusic.prototype.listRoot = function () {
                 var blocks = resp.result.stations.map(function (x) { return p.stationToRadio(x.station); });
                 for (var i = 0; i < blocks.length; ++i) {
                     self.titles[blocks[i].id] = blocks[i].title;
-                    response.navigation.lists[0].items.push(blocks[i]);
+                    homeCatalog.radio.push(blocks[i]);
                 }
             } catch (err) {
                 self.addDiagnosticLog('rotor dashboard mapping failed', { message: err && err.message ? err.message : String(err) });
@@ -936,19 +1233,20 @@ yandexMusic.prototype.browseRadio = function (playlist_id) {
     var self = this;
     var defer = libQ.defer();
 
-    // Always create new radio
+    // Always start a fresh station session for the browse page.
     self.playlists[playlist_id] = new playlist(self.client, self.uid, playlist_id, 'radio', self.logger);
-    self.playlists[playlist_id].title = self.titles[playlist_id];
+    self.playlists[playlist_id].title = self.titles[playlist_id] || playlist_id;
+    var p = self.playlists[playlist_id];
 
-    self.playlists[playlist_id].fetch().then(function (tracks) {
-        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
+    p.fetchRadioPool(10).then(function (tracks) {
+        return p.markFavouriteStates(tracks).then(function (tracks) {
             var response = {
                 navigation: {
                     lists: [
                         {
                             "availableListViews": ["list"],
                             "type": "playlist",
-                            "title": self.playlists[playlist_id].title,
+                            "title": p.title,
                             "items": tracks
                         }
                     ]
@@ -957,6 +1255,10 @@ yandexMusic.prototype.browseRadio = function (playlist_id) {
             defer.resolve(response);
         });
     }).fail(function (err) {
+        self.addDiagnosticLog('radio browse failed', {
+            station: playlist_id,
+            message: err && err.message ? err.message : String(err)
+        });
         defer.reject(new Error());
     });
 

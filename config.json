@@ -6,5 +6,9 @@
   "hq": {
     "type": "boolean",
     "value": true
+  },
+  "homeTiles": {
+    "type": "string",
+    "value": ""
   }
 }
