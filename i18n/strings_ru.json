@@ -55,5 +55,15 @@
   "SEARCH_BEST_SECTION":"Лучшее совпадение",
   "SEARCH_SONGS_SECTION":"Треки",
   "SEARCH_ALBUMS_SECTION":"Альбомы",
-  "SEARCH_ARTISTS_SECTION":"Исполнители"
+  "SEARCH_PLAYLISTS_SECTION":"Плейлисты",
+  "SEARCH_ARTISTS_SECTION":"Исполнители",
+  "ACTIONS":"Действия",
+  "LIKE_ALBUM":"♡ Добавить альбом в любимые",
+  "UNLIKE_ALBUM":"♥ Убрать альбом из любимых",
+  "LIKE_ARTIST":"♡ Добавить исполнителя в любимые",
+  "UNLIKE_ARTIST":"♥ Убрать исполнителя из любимых",
+  "ALBUM_LIKED":"Альбом добавлен в любимые",
+  "ALBUM_UNLIKED":"Альбом убран из любимых",
+  "ARTIST_LIKED":"Исполнитель добавлен в любимые",
+  "ARTIST_UNLIKED":"Исполнитель убран из любимых"
 }

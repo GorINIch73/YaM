@@ -13,6 +13,7 @@ function Playlist(client, user_id, playlist_id, type, logger) {
     self.logger = logger;
     self.title = '';
     self.tracks = [];
+    self.trackByUri = {};
     self.batch_id = 0;
     self.new_tracks = [];
     self.lastRadioQueue = '';
@@ -89,13 +90,14 @@ function getCoverUri(uriTemplate, size) {
 }
 
 Playlist.prototype.trackToSong = function(track, album, artist, playlist_id) {
+    var self = this;
     var alb = album ? album : (track.albums[0] ? track.albums[0] : false);
     var art = artist ? artist : (track.artists[0] ? track.artists[0] : false);
     var id = alb ? (track.id + ':' + alb.id) : track.id;
     if (playlist_id) {
         id = id + '@' + playlist_id;
     }
-    return {
+    var song = {
         id: id,
         service: 'yam',
         type: 'song',
@@ -110,28 +112,10 @@ Playlist.prototype.trackToSong = function(track, album, artist, playlist_id) {
         bitdepth: '',
         trackType: ''
     };
+    self.trackByUri[song.uri] = song;
+    return song;
 };
 
-Playlist.prototype.trackToFolder = function(track) {
-    var alb = track.albums[0] ? track.albums[0] : false;
-    var art = track.artists[0] ? track.artists[0] : false;
-    var id = alb ? (track.id + ':' + alb.id) : track.id;
-    return {
-        id: id,
-        service: 'yam',
-        type: 'folder',
-        name: track.title,
-        title: track.title,
-        album: alb ? alb.title : '',
-        artist: art ? art.name : '',
-        duration: Math.round(track.durationMs / 1000),
-        albumart: getCoverUri(track.coverUri, 200),
-        uri: 'yam/track/' + id,
-        samplerate: '',
-        bitdepth: '',
-        trackType: ''
-    };
-};
 
 Playlist.prototype.landingToPlaylist = function(landing) {
     var id = landing.uid + ':' + landing.kind;
@@ -175,7 +159,7 @@ Playlist.prototype.artistToArtist = function(artist) {
         name: artist.name,
         title: artist.name,
         artist: artist.name,
-        albumart: (artist.cover) ? getCoverUri(artist.cover.uri, 200) : '',
+        albumart: (artist.cover) ? getCoverUri(artist.cover.uri, 200) : '/albumart?sourceicon=music_service/yam/icons/artist.png',
         uri: 'yam/artist/' + id,
     };
 };
@@ -353,12 +337,24 @@ Playlist.prototype.fetchPlaylist = function() {
     return defer.promise;
 };
 
+function formatDuration(seconds) {
+    seconds = Math.round(Number(seconds) || 0);
+    if (!seconds) return '';
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    var s = seconds % 60;
+    var ss = (s < 10 ? '0' : '') + s;
+    if (h > 0) return h + ':' + (m < 10 ? '0' : '') + m + ':' + ss;
+    return m + ':' + ss;
+}
+
 Playlist.prototype.fetchArtist = function() {
     var self = this;
     var defer = libQ.defer();
 
     self.client.artists.getArtistsBriefInfo(self.playlist_id).then(function (resp) {
-        self.title = resp.result.artist.name;
+        self.artist = resp.result.artist || {};
+        self.title = self.artist.name || self.title;
         self.client.artists.getArtistsDirectAlbums(self.playlist_id, 0, 100, 'year').then(function (resp) {
             self.tracks = resp.result.albums.map(function (x) { return self.albumToAlbum(x); });
             defer.resolve(self.tracks);
@@ -379,12 +375,14 @@ Playlist.prototype.fetchAlbum = function() {
     self.client.albums.getAlbumsWithTracks(self.playlist_id).then(function (resp) {
         self.title = resp.result.title;
         var album = resp.result;
+        self.album = album;
         var artist = (resp.result.artists[0]) ? resp.result.artists[0] : false;
         var tracks = [];
         for (var i = 0; i < resp.result.volumes.length; ++i) {
             var v = resp.result.volumes[i].map(function (x) { return self.trackToSong(x, album, artist, self.playlist_id); });
             tracks = tracks.concat(v);
         }
+        self.albumDuration = tracks.reduce(function (sum, item) { return sum + (Number(item.duration) || 0); }, 0);
         self.tracks = tracks;
         defer.resolve(self.tracks);
     }).catch(function (err) {
@@ -392,6 +390,42 @@ Playlist.prototype.fetchAlbum = function() {
     });
 
     return defer.promise;
+};
+
+Playlist.prototype.albumInfo = function() {
+    var self = this;
+    var album = self.album || {};
+    var artists = album.artists || [];
+    var artistNames = artists.map(function (a) { return a.name; }).filter(Boolean).join(', ');
+    var cover = album.coverUri || (album.cover && album.cover.uri) || '';
+    var title = album.title || self.title;
+    return {
+        uri: 'yam/album/' + (album.id || self.playlist_id),
+        service: 'yam',
+        type: 'album',
+        title: title,
+        album: title,
+        artist: artistNames,
+        albumart: cover ? getCoverUri(cover, 400) : '/albumart?sourceicon=music_service/yam/icons/album.png',
+        year: album.year ? String(album.year) : '',
+        genre: album.genre || '',
+        duration: formatDuration(self.albumDuration)
+    };
+};
+
+Playlist.prototype.artistInfo = function() {
+    var self = this;
+    var artist = self.artist || {};
+    var cover = (artist.cover && artist.cover.uri) || artist.ogImage || '';
+    var title = artist.name || self.title;
+    return {
+        uri: 'yam/artist/' + (artist.id || self.playlist_id),
+        service: 'yam',
+        type: 'artist',
+        title: title,
+        artist: title,
+        albumart: cover ? getCoverUri(cover, 400) : '/albumart?sourceicon=music_service/yam/icons/artist.png'
+    };
 };
 
 var PLAYLIST_PAGE_SIZE = 100;
@@ -460,7 +494,7 @@ Playlist.prototype.explodeTrack = function(uri) {
     var self = this
     var defer = libQ.defer()
 
-    var track = self.tracks.find(function (x) { return x.uri == uri; });
+    var track = self.trackByUri[uri] || self.tracks.find(function (x) { return x.uri == uri; });
     if (track) {
         defer.resolve([track]);
     } else {

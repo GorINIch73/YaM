@@ -48,6 +48,9 @@ function yandexMusic(context) {
     self.lastPlaybackState = null;
     self.genreTitles = {};
     self.homeCatalog = null;
+    self.knownTrackItems = {};
+    self.likedAlbumsCache = null;
+    self.likedArtistsCache = null;
     self.favouriteOverride = null;
     self.favouriteRefreshSeq = 0;
 
@@ -185,6 +188,8 @@ yandexMusic.prototype.initClient = function() {
     self.prefetched = null;
     self.prefetchInFlight = null;
     self.radioRefillInFlight = '';
+    self.likedAlbumsCache = null;
+    self.likedArtistsCache = null;
     self.playSeq++;
     if (self.client) delete self.client._yamLikedTrackCache;
     self.browseCache.del('root');
@@ -589,6 +594,10 @@ yandexMusic.prototype.handleBrowseUri = function (curUri) {
                 tileUri = encodedTile;
             }
             response = self.toggleHomePin(tileUri);
+        } else if (curUri.startsWith('yam/like/album/')) {
+            response = self.toggleAlbumLike(uriParts.pop());
+        } else if (curUri.startsWith('yam/like/artist/')) {
+            response = self.toggleArtistLike(uriParts.pop());
         } else if (curUri.startsWith('yam/radio/')) {
             response = self.browseRadio(uriParts.pop());
         } else if (curUri.startsWith('yam/playlist/')) {
@@ -1321,6 +1330,136 @@ yandexMusic.prototype.browsePlaylist = function (playlist_id, page) {
     return defer.promise;
 };
 
+yandexMusic.prototype.getLikedAlbumIds = function () {
+    var self = this;
+    if (!self.uid) return libQ.resolve({});
+    var cache = self.likedAlbumsCache;
+    if (cache && cache.userId === String(self.uid) && cache.expiresAt > Date.now()) {
+        return libQ.resolve(cache.ids);
+    }
+    var defer = libQ.defer();
+    self.client.request.request({
+        method: 'GET',
+        url: '/users/{uid}/likes/albums',
+        path: { uid: self.uid }
+    }).then(function (resp) {
+        var list = Array.isArray(resp && resp.result) ? resp.result : [];
+        var ids = {};
+        list.forEach(function (item) {
+            var id = item && typeof item === 'object' ? item.id : item;
+            if (id !== undefined && id !== null) ids[String(id)] = true;
+        });
+        self.likedAlbumsCache = { userId: String(self.uid), expiresAt: Date.now() + 60000, ids: ids };
+        defer.resolve(ids);
+    }, function (err) {
+        defer.reject(err);
+    });
+    return defer.promise;
+};
+
+yandexMusic.prototype.getLikedArtistIds = function () {
+    var self = this;
+    if (!self.uid) return libQ.resolve({});
+    var cache = self.likedArtistsCache;
+    if (cache && cache.userId === String(self.uid) && cache.expiresAt > Date.now()) {
+        return libQ.resolve(cache.ids);
+    }
+    var defer = libQ.defer();
+    self.client.request.request({
+        method: 'GET',
+        url: '/users/{uid}/likes/artists',
+        path: { uid: self.uid }
+    }).then(function (resp) {
+        var list = Array.isArray(resp && resp.result) ? resp.result : [];
+        var ids = {};
+        list.forEach(function (item) {
+            var id = item && typeof item === 'object' ? item.id : item;
+            if (id !== undefined && id !== null) ids[String(id)] = true;
+        });
+        self.likedArtistsCache = { userId: String(self.uid), expiresAt: Date.now() + 60000, ids: ids };
+        defer.resolve(ids);
+    }, function (err) {
+        defer.reject(err);
+    });
+    return defer.promise;
+};
+
+yandexMusic.prototype.likeActionItem = function (kind, id, liked) {
+    var self = this;
+    var isAlbum = kind === 'album';
+    var label = self.getI18n(isAlbum ? (liked ? 'UNLIKE_ALBUM' : 'LIKE_ALBUM') : (liked ? 'UNLIKE_ARTIST' : 'LIKE_ARTIST'));
+    return {
+        id: 'like:' + kind + ':' + id,
+        service: 'yam',
+        type: 'folder',
+        name: label,
+        title: label,
+        artist: '',
+        album: '',
+        albumart: '/albumart?sourceicon=music_service/yam/icons/' + (isAlbum ? 'album.png' : 'artist.png'),
+        uri: 'yam/like/' + kind + '/' + id
+    };
+};
+
+yandexMusic.prototype.postLikedEntity = function (uid, plural, id, add) {
+    var self = this;
+    var headers = Object.assign({}, self.client.request.config.HEADERS, {
+        'Content-Type': 'application/x-www-form-urlencoded'
+    });
+    var field = plural === 'albums' ? 'albumIds' : 'artistIds';
+    var body = {};
+    body[field] = String(id);
+    return axios.post(
+        'https://api.music.yandex.net/users/' + encodeURIComponent(uid) + '/likes/' + plural + (add ? '/add-multiple' : '/remove'),
+        querystring.stringify(body),
+        { headers: headers, timeout: 15000 }
+    ).then(function (resp) {
+        if (resp && resp.data && resp.data.error) {
+            throw new Error(resp.data.error.message || 'Yandex Music rejected the like');
+        }
+    });
+};
+
+yandexMusic.prototype.toggleEntityLike = function (kind, id, browseFn) {
+    var self = this;
+    var defer = libQ.defer();
+    var isAlbum = kind === 'album';
+    var plural = isAlbum ? 'albums' : 'artists';
+
+    self.checkUid().then(function (uid) {
+        if (!uid) throw new Error(self.getI18n('LOGIN_FAILED'));
+        var idsPromise = isAlbum ? self.getLikedAlbumIds() : self.getLikedArtistIds();
+        return idsPromise.then(function (ids) {
+            var wasLiked = !!ids[String(id)];
+            return self.postLikedEntity(uid, plural, id, !wasLiked).then(function () {
+                if (isAlbum) self.likedAlbumsCache = null;
+                else self.likedArtistsCache = null;
+                self.addDiagnosticLog('entity like toggled', { kind: kind, id: id, liked: !wasLiked });
+                var toastKey = isAlbum ? (wasLiked ? 'ALBUM_UNLIKED' : 'ALBUM_LIKED') : (wasLiked ? 'ARTIST_UNLIKED' : 'ARTIST_LIKED');
+                self.commandRouter.pushToastMessage('success', self.getI18n('YAM_ACCOUNT'), self.getI18n(toastKey));
+                return browseFn.call(self, id).then(function (response) {
+                    response.saveInBrowsingHistory = false;
+                    defer.resolve(response);
+                });
+            });
+        });
+    }).fail(function (err) {
+        self.addDiagnosticLog('entity like failed', { kind: kind, id: id, message: err && err.message ? err.message : String(err) });
+        self.commandRouter.pushToastMessage('error', self.getI18n('YAM_ACCOUNT'), self.getI18n('LIKE_FAILED'));
+        defer.reject(err);
+    });
+
+    return defer.promise;
+};
+
+yandexMusic.prototype.toggleAlbumLike = function (album_id) {
+    return this.toggleEntityLike('album', album_id, this.browseAlbum);
+};
+
+yandexMusic.prototype.toggleArtistLike = function (artist_id) {
+    return this.toggleEntityLike('artist', artist_id, this.browseArtist);
+};
+
 yandexMusic.prototype.browseArtist = function (playlist_id) {
     var self = this;
     var defer = libQ.defer();
@@ -1330,22 +1469,34 @@ yandexMusic.prototype.browseArtist = function (playlist_id) {
     if (!self.playlists[internal_id]) {
         self.playlists[internal_id] = new playlist(self.client, self.uid, playlist_id, 'artist', self.logger);
     }
+    var p = self.playlists[internal_id];
 
-    self.playlists[internal_id].fetch().then(function (tracks) {
-        var response = {
-            navigation: {
-                lists: [
-                    {
-                        "availableListViews": ["list"],
-                        "type": "folder",
-                        "title": self.playlists[internal_id].title,
-                        "items": tracks
-                    }
-                ]
-            }
-        };
-        defer.resolve(response);
+    p.fetch().then(function (albums) {
+        return self.getLikedArtistIds().then(function (ids) { return ids; }, function () { return {}; }).then(function (ids) {
+            var liked = !!ids[String(playlist_id)];
+            var response = {
+                navigation: {
+                    lists: [
+                        {
+                            "availableListViews": ["list"],
+                            "type": "title",
+                            "title": self.getI18n('ACTIONS'),
+                            "items": [self.likeActionItem('artist', playlist_id, liked)]
+                        },
+                        {
+                            "availableListViews": ["grid", "list"],
+                            "type": "title",
+                            "title": self.getI18n('SEARCH_ALBUMS_SECTION'),
+                            "items": albums
+                        }
+                    ],
+                    info: p.artistInfo()
+                }
+            };
+            defer.resolve(response);
+        });
     }).fail(function (err) {
+        self.addDiagnosticLog('artist browse failed', { artist: playlist_id, message: err && err.message ? err.message : String(err) });
         defer.reject(new Error());
     });
 
@@ -1359,24 +1510,46 @@ yandexMusic.prototype.browseAlbum = function (playlist_id) {
     if (!self.playlists[playlist_id]) {
         self.playlists[playlist_id] = new playlist(self.client, self.uid, playlist_id, 'album', self.logger);
     }
+    var p = self.playlists[playlist_id];
 
-    self.playlists[playlist_id].fetch().then(function (tracks) {
-        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
-            var response = {
-                navigation: {
-                    lists: [
-                        {
-                            "availableListViews": ["list"],
-                            "type": "folder",
-                            "title": self.playlists[playlist_id].title,
-                            "items": tracks
-                        }
-                    ]
+    p.fetch().then(function (tracks) {
+        return p.markFavouriteStates(tracks).then(function (tracks) {
+            return self.getLikedAlbumIds().then(function (ids) { return ids; }, function () { return {}; }).then(function (ids) {
+                var liked = !!ids[String(playlist_id)];
+                var lists = [
+                    {
+                        "availableListViews": ["list"],
+                        "type": "title",
+                        "title": self.getI18n('ACTIONS'),
+                        "items": [self.likeActionItem('album', playlist_id, liked)]
+                    }
+                ];
+                var albumArtists = (p.album && p.album.artists) || [];
+                if (albumArtists.length) {
+                    lists.push({
+                        "availableListViews": ["grid", "list"],
+                        "type": "title",
+                        "title": self.getI18n('SEARCH_ARTISTS_SECTION'),
+                        "items": albumArtists.map(function (artist) { return p.artistToArtist(artist); })
+                    });
                 }
-            };
-            defer.resolve(response);
+                lists.push({
+                    "availableListViews": ["list"],
+                    "type": "playlist",
+                    "title": self.getI18n('SEARCH_SONGS_SECTION'),
+                    "items": tracks
+                });
+                var response = {
+                    navigation: {
+                        lists: lists,
+                        info: p.albumInfo()
+                    }
+                };
+                defer.resolve(response);
+            });
         });
     }).fail(function (err) {
+        self.addDiagnosticLog('album browse failed', { album: playlist_id, message: err && err.message ? err.message : String(err) });
         defer.reject(new Error());
     });
 
@@ -1849,14 +2022,19 @@ yandexMusic.prototype.explodeUri = function(curUri) {
 
     if (curUri.startsWith('yam')) {
         if (curUri.startsWith('yam/track/')) {
-            var track_id = uriParts.pop();
-            var ids = track_id.split('@');
-            var playlist_id = (ids.length > 0) ? ids[1] : '';
-            var p = self.playlists[playlist_id];
-            if (!p) {
-                p = new playlist(self.client, self.uid);
+            var cachedSong = self.knownTrackItems[curUri];
+            if (cachedSong) {
+                response = libQ.resolve([Object.assign({}, cachedSong)]);
+            } else {
+                var track_id = uriParts.pop();
+                var ids = track_id.split('@');
+                var playlist_id = (ids.length > 1) ? ids[1] : '';
+                var p = self.playlists[playlist_id];
+                if (!p) {
+                    p = new playlist(self.client, self.uid);
+                }
+                response = p.explodeTrack(curUri);
             }
-            response = p.explodeTrack(curUri);
         } else if (curUri.startsWith('yam/myplaylists')) {
             var defer = libQ.defer();
             self.client.user.getPlayLists(self.uid).then(function (resp) {
@@ -1977,65 +2155,100 @@ yandexMusic.prototype.search = function (query) {
     return this._search(query.value, 'all');
 };
 
+yandexMusic.prototype.registerSearchTracks = function (items) {
+    var self = this;
+    (items || []).forEach(function (item) {
+        if (!item || !item.uri || item.type !== 'song') return;
+        self.knownTrackItems[item.uri] = item;
+    });
+    var keys = Object.keys(self.knownTrackItems);
+    while (keys.length > 500) {
+        delete self.knownTrackItems[keys.shift()];
+    }
+};
+
+// Search returns an array of homogeneous lists: Volumio sends the whole list
+// when a song is clicked, so mixing artists/albums/songs in one list would put
+// them into the queue and break playback. Separate lists also make the
+// "Artists" section explicit for navigating to an artist.
 yandexMusic.prototype._search = function (text, type) {
     var self = this;
     var defer = libQ.defer();
 
     self.client.search.search(text, 0, type, false).then(function (resp) {
-        var response = {
-            "title": self.getI18n('SEARCH_RESULTS'),
-            "icon": "fa fa-music",
-            "availableListViews": ["list", "grid"],
-            "items": [
-            ]
-        };
-
+        var result = resp.result || {};
         var p = new playlist(self.client, self.uid);
-        var items;
-        var block;
+        var lists = [];
+        var best = result.best;
 
-        block = resp.result.best;
-        if (block && (block.type == 'artist' || block.type == 'album')) {
-            response.items.push({"type": "title", "title": self.getI18n('SEARCH_BEST_SECTION')});
-            if (block.type == 'artist') {
-                response.items.push(p.artistToArtist(block.result));
-            }
-            if (block.type == 'album') {
-                response.items.push(p.albumToAlbum(block.result));
-            }
+        function addList(title, items, views) {
+            if (!items || !items.length) return;
+            lists.push({
+                title: title,
+                icon: 'fa fa-music',
+                availableListViews: views || ['list'],
+                items: items
+            });
         }
 
-        block = resp.result.artists;
-        if (block && block.results.length > 0) {
-            response.items.push({"type": "title", "title": self.getI18n('SEARCH_ARTISTS_SECTION')});
-            items = block.results.map(function (x) { return p.artistToArtist(x); });
-            for (var i = 0; i < items.length; ++i) {
-                response.items.push(items[i]);
-            }
-        }
+        // Best match can be an artist, album, track or playlist.
+        var bestItem = null;
+        if (best && best.type == 'artist') bestItem = p.artistToArtist(best.result);
+        else if (best && best.type == 'album') bestItem = p.albumToAlbum(best.result);
+        else if (best && best.type == 'track') bestItem = p.trackToSong(best.result, false, false, false);
+        else if (best && best.type == 'playlist') bestItem = p.landingToPlaylist(best.result);
+        if (bestItem) addList(self.getI18n('SEARCH_BEST_SECTION'), [bestItem], ['list']);
 
-        block = resp.result.albums;
-        if (block && block.results.length > 0) {
-            response.items.push({"type": "title", "title": self.getI18n('SEARCH_ALBUMS_SECTION')});
-            items = block.results.map(function (x) { return p.albumToAlbum(x); });
-            for (var i = 0; i < items.length; ++i) {
-                response.items.push(items[i]);
-            }
-        }
+        var artistResults = (result.artists && result.artists.results) || [];
+        var trackResults = (result.tracks && result.tracks.results) || [];
+        var albumResults = (result.albums && result.albums.results) || [];
+        var playlistResults = (result.playlists && result.playlists.results) || [];
 
-        block = resp.result.tracks;
-        if (block && block.results.length > 0) {
-            response.items.push({"type": "title", "title": self.getI18n('SEARCH_SONGS_SECTION')});
-            items = block.results.map(function (x) { return p.trackToFolder(x); });
-            for (var i = 0; i < items.length; ++i) {
-                response.items.push(items[i]);
-            }
+        // Artists section includes artists from found tracks/albums too:
+        // song searches often return the track artist in tracks but not in
+        // artists.results, and there was no way to open that artist.
+        var seenArtists = {};
+        var artistItems = [];
+        var MAX_SEARCH_ARTISTS = 25;
+        function addArtist(artist) {
+            if (!artist || artist.id === undefined || artist.id === null) return;
+            if (artistItems.length >= MAX_SEARCH_ARTISTS) return;
+            var id = String(artist.id);
+            if (seenArtists[id]) return;
+            seenArtists[id] = true;
+            artistItems.push(p.artistToArtist(artist));
         }
+        // Best-match artist(s) first, then Yandex artists results, then
+        // artists of found tracks/albums (so song searches can open the artist).
+        if (best && best.type == 'artist') addArtist(best.result);
+        if (best && (best.type == 'track' || best.type == 'album')) {
+            ((best.result && best.result.artists) || []).forEach(addArtist);
+        }
+        artistResults.forEach(addArtist);
+        trackResults.forEach(function (track) {
+            (track.artists || []).forEach(addArtist);
+        });
+        albumResults.forEach(function (album) {
+            (album.artists || []).forEach(addArtist);
+        });
+        addList(self.getI18n('SEARCH_ARTISTS_SECTION'), artistItems, ['grid', 'list']);
 
-        p.markFavouriteStates(response.items).then(function () {
-            defer.resolve(response);
+        var albumItems = albumResults.map(function (x) { return p.albumToAlbum(x); });
+        addList(self.getI18n('SEARCH_ALBUMS_SECTION'), albumItems, ['grid', 'list']);
+
+        var playlistItems = playlistResults.map(function (x) { return p.landingToPlaylist(x); });
+        addList(self.getI18n('SEARCH_PLAYLISTS_SECTION'), playlistItems, ['grid', 'list']);
+
+        var songItems = trackResults.map(function (x) { return p.trackToSong(x, false, false, false); });
+        addList(self.getI18n('SEARCH_SONGS_SECTION'), songItems, ['list']);
+        self.registerSearchTracks(songItems);
+
+        var allItems = [];
+        lists.forEach(function (list) { allItems = allItems.concat(list.items); });
+        p.markFavouriteStates(allItems).then(function () {
+            defer.resolve(lists);
         }).fail(function () {
-            defer.resolve(response);
+            defer.resolve(lists);
         });
     }).catch(function (err) {
         defer.reject(new Error());
@@ -2051,9 +2264,7 @@ yandexMusic.prototype.goto = function(data){
     self._search(data.value, data.type).then(function (data) {
         var response = {
             navigation: {
-                lists: [
-                    data 
-                ]
+                lists: Array.isArray(data) ? data : [data]
             }
         };
         defer.resolve(response);

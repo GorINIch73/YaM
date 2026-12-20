@@ -55,5 +55,15 @@
   "SEARCH_BEST_SECTION":"Best match",
   "SEARCH_SONGS_SECTION":"Songs",
   "SEARCH_ALBUMS_SECTION":"Albums",
-  "SEARCH_ARTISTS_SECTION":"Artists"
+  "SEARCH_PLAYLISTS_SECTION":"Playlists",
+  "SEARCH_ARTISTS_SECTION":"Artists",
+  "ACTIONS":"Actions",
+  "LIKE_ALBUM":"♡ Like album",
+  "UNLIKE_ALBUM":"♥ Unlike album",
+  "LIKE_ARTIST":"♡ Like artist",
+  "UNLIKE_ARTIST":"♥ Unlike artist",
+  "ALBUM_LIKED":"Album added to liked albums",
+  "ALBUM_UNLIKED":"Album removed from liked albums",
+  "ARTIST_LIKED":"Artist added to liked artists",
+  "ARTIST_UNLIKED":"Artist removed from liked artists"
 }
