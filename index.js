@@ -866,11 +866,11 @@ yandexMusic.prototype.buildCustomizeResponse = function (catalog) {
         });
     }
 
-    addList(self.getI18n('OPEN_HOME'), [{
+    addList(self.getI18n('CUSTOMIZE_EXIT'), [{
         service: 'yam',
         type: 'folder',
-        name: self.getI18n('MY_HOME'),
-        title: self.getI18n('MY_HOME'),
+        name: self.getI18n('BACK_TO_HOME'),
+        title: self.getI18n('BACK_TO_HOME'),
         artist: '',
         album: '',
         albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
