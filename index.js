@@ -35,6 +35,9 @@ function yandexMusic(context) {
     self.logPath = __dirname + '/yam-diagnostic.log';
     self.current_track = false;
     self.positionAtPrefetch = -1;
+    // MPD stream URL -> numeric Yandex track id. Volumio sends the stream URL
+    // as state.uri, so this restores the track identity for likes.
+    self.streamTrack = {};
 
     self.proxy = new proxy(self.logger);
 }
@@ -163,6 +166,8 @@ yandexMusic.prototype.initClient = function() {
 
     self.uid = undefined;
     self.playlists = {};
+    self.streamTrack = {};
+    if (self.client) delete self.client._yamLikedTrackCache;
     self.browseCache.del('root');
 
     self.client = new clientApi({
@@ -344,6 +349,89 @@ yandexMusic.prototype.addToBrowseSources = function () {
 yandexMusic.prototype.removeFromBrowseSources = function () {
 
     this.commandRouter.volumioRemoveToBrowseSources(this.getI18n('YM'));
+};
+
+// Volumio sends either the queue item uri (yam/track/<id>) or the actual
+// stream URL from MPD state. Normalize both to the numeric Yandex track id.
+yandexMusic.prototype.getTrackIdFromFavourite = function (data) {
+    var uri = (data && typeof data.uri == 'string') ? data.uri : '';
+    var match = uri.match(/^yam\/track\/([^/?#]+)/);
+    if (match) {
+        return match[1].split('@')[0].split(':')[0] || null;
+    }
+    if (this.streamTrack && this.streamTrack[uri]) {
+        return this.streamTrack[uri];
+    }
+    return null;
+};
+
+yandexMusic.prototype.rememberStreamTrack = function (streamUri, trackId) {
+    var self = this;
+    if (!streamUri || !trackId) return;
+    var baseId = String(trackId).split('@')[0].split(':')[0];
+    if (!baseId) return;
+    self.streamTrack[streamUri] = baseId;
+    var keys = Object.keys(self.streamTrack);
+    if (keys.length > 200) {
+        delete self.streamTrack[keys[0]];
+    }
+};
+
+yandexMusic.prototype.setTrackFavourite = function (data, liked) {
+    var self = this;
+    var trackId = self.getTrackIdFromFavourite(data);
+
+    if (!trackId) {
+        self.addDiagnosticLog('favourite: unresolved track', { uri: data && data.uri });
+        self.commandRouter.pushToastMessage('error', self.getI18n('YAM_ACCOUNT'), self.getI18n('LIKE_FAILED'));
+        return libQ.reject(new Error(self.getI18n('LIKE_FAILED')));
+    }
+
+    return self.checkUid().then(function (uid) {
+        if (!uid) {
+            throw new Error(self.getI18n('LOGIN_FAILED'));
+        }
+
+        var action = liked ? 'add-multiple' : 'remove';
+        var headers = Object.assign({}, self.client.request.config.HEADERS, {
+            'Content-Type': 'application/x-www-form-urlencoded'
+        });
+        return axios.post(
+            'https://api.music.yandex.net/users/' + encodeURIComponent(uid) + '/likes/tracks/' + action,
+            querystring.stringify({ 'track-ids': trackId }),
+            { headers: headers, timeout: 15000 }
+        ).then(function (resp) {
+            if (resp && resp.data && resp.data.error) {
+                throw new Error(resp.data.error.message || 'Yandex Music rejected the like');
+            }
+            delete self.client._yamLikedTrackCache;
+            var likesPlaylist = self.playlists[uid + ':3'];
+            if (likesPlaylist) {
+                likesPlaylist.tracks = [];
+            }
+            self.addDiagnosticLog('favourite sent', { trackId: trackId, liked: liked });
+            if (typeof self.commandRouter.emitFavourites === 'function') {
+                self.commandRouter.emitFavourites({
+                    service: 'yam',
+                    uri: data.uri,
+                    favourite: !!liked
+                });
+            }
+            self.commandRouter.pushToastMessage('success', self.getI18n('YAM_ACCOUNT'), self.getI18n(liked ? 'LIKE_SENT' : 'LIKE_REMOVED'));
+        });
+    }).catch(function (err) {
+        self.addDiagnosticLog('favourite failed', { trackId: trackId, message: err && err.message });
+        self.commandRouter.pushToastMessage('error', self.getI18n('YAM_ACCOUNT'), self.getI18n('LIKE_FAILED'));
+        throw err;
+    });
+};
+
+yandexMusic.prototype.addToFavourites = function (data) {
+    return this.setTrackFavourite(data, true);
+};
+
+yandexMusic.prototype.removeFromFavourites = function (data) {
+    return this.setTrackFavourite(data, false);
 };
 
 yandexMusic.prototype.handleBrowseUri = function (curUri) {
@@ -667,19 +755,21 @@ yandexMusic.prototype.browseRadio = function (playlist_id) {
     self.playlists[playlist_id].title = self.titles[playlist_id];
 
     self.playlists[playlist_id].fetch().then(function (tracks) {
-        var response = {
-            navigation: {
-                lists: [
-                    {
-                        "availableListViews": ["list"],
-                        "type": "playlist",
-                        "title": self.playlists[playlist_id].title,
-                        "items": tracks
-                    }
-                ]
-            }
-        };
-        defer.resolve(response);
+        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
+            var response = {
+                navigation: {
+                    lists: [
+                        {
+                            "availableListViews": ["list"],
+                            "type": "playlist",
+                            "title": self.playlists[playlist_id].title,
+                            "items": tracks
+                        }
+                    ]
+                }
+            };
+            defer.resolve(response);
+        });
     }).fail(function (err) {
         defer.reject(new Error());
     });
@@ -697,19 +787,21 @@ yandexMusic.prototype.browsePlaylist = function (playlist_id) {
     }
 
     self.playlists[playlist_id].fetch().then(function (tracks) {
-        var response = {
-            navigation: {
-                lists: [
-                    {
-                        "availableListViews": ["list"],
-                        "type": "playlist",
-                        "title": self.playlists[playlist_id].title,
-                        "items": tracks
-                    }
-                ]
-            }
-        };
-        defer.resolve(response);
+        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
+            var response = {
+                navigation: {
+                    lists: [
+                        {
+                            "availableListViews": ["list"],
+                            "type": "playlist",
+                            "title": self.playlists[playlist_id].title,
+                            "items": tracks
+                        }
+                    ]
+                }
+            };
+            defer.resolve(response);
+        });
     }).fail(function (err) {
         defer.reject(new Error());
     });
@@ -757,19 +849,21 @@ yandexMusic.prototype.browseAlbum = function (playlist_id) {
     }
 
     self.playlists[playlist_id].fetch().then(function (tracks) {
-        var response = {
-            navigation: {
-                lists: [
-                    {
-                        "availableListViews": ["list"],
-                        "type": "folder",
-                        "title": self.playlists[playlist_id].title,
-                        "items": tracks
-                    }
-                ]
-            }
-        };
-        defer.resolve(response);
+        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
+            var response = {
+                navigation: {
+                    lists: [
+                        {
+                            "availableListViews": ["list"],
+                            "type": "folder",
+                            "title": self.playlists[playlist_id].title,
+                            "items": tracks
+                        }
+                    ]
+                }
+            };
+            defer.resolve(response);
+        });
     }).fail(function (err) {
         defer.reject(new Error());
     });
@@ -849,6 +943,7 @@ yandexMusic.prototype.clearAddPlayTrack = function(track) {
             track_uri = data.uri;
             track.codec = data.codec;
             track.bitrate = data.bitrate;
+            self.rememberStreamTrack(data.uri, track_id);
             self.addDiagnosticLog('clearAddPlayTrack', { track: track_id, codec: data.codec, bitrate: data.bitrate, quality: data.quality, ext: data.ext });
             return self.mpdPlugin.sendMpdCommand('addid "' + track_uri + '"', []);
         })
@@ -889,6 +984,7 @@ yandexMusic.prototype.prefetch = function(track) {
 
     return getTrackUrl(self.client, track_id, self.hq, self.logger, self.proxy.port)
         .then(function (data) {
+            self.rememberStreamTrack(data.uri, track_id);
             self.addDiagnosticLog('prefetch', { track: track_id, uri: data.uri, positionAtPrefetch: self.positionAtPrefetch });
             return self.mpdPlugin.sendMpdCommand('addid "' + data.uri + '"', [])
         })
@@ -1200,7 +1296,11 @@ yandexMusic.prototype._search = function (text, type) {
             }
         }
 
-        defer.resolve(response);
+        p.markFavouriteStates(response.items).then(function () {
+            defer.resolve(response);
+        }).fail(function () {
+            defer.resolve(response);
+        });
     }).catch(function (err) {
         defer.reject(new Error());
     });

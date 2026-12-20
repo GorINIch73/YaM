@@ -17,6 +17,63 @@ function Playlist(client, user_id, playlist_id, type, logger) {
     self.new_tracks = [];
 };
 
+// Cache the likes library briefly so every browse result can carry the
+// favourite flag Volumio uses to draw the heart. The cache lives on the
+// authenticated client, so it is shared by playlist objects for this account
+// and invalidated after a like/unlike.
+Playlist.prototype.getLikedTrackIds = function() {
+    var self = this;
+    if (!self.user_id) {
+        return libQ.resolve({});
+    }
+    var now = Date.now();
+    var cache = self.client._yamLikedTrackCache;
+    if (cache && cache.userId == String(self.user_id) && cache.expiresAt > now) {
+        return libQ.resolve(cache.ids);
+    }
+    return self.client.tracks.getLikedTracksIds(self.user_id).then(function(resp) {
+        var result = (resp || {}).result || resp || {};
+        var library = result.library || result;
+        var liked = Array.isArray(library.tracks) ? library.tracks :
+            (Array.isArray(result.tracks) ? result.tracks : []);
+        var ids = {};
+        liked.forEach(function(item) {
+            var track = item && item.track ? item.track : item;
+            var id = track && (track.id || track.trackId || track.track_id);
+            if (id === undefined || id === null || id === '') return;
+            id = String(id);
+            ids[id] = true;
+            // Some API/client versions include the album id in the track id.
+            ids[id.split(':')[0]] = true;
+        });
+        self.client._yamLikedTrackCache = {
+            userId: String(self.user_id),
+            expiresAt: Date.now() + 60000,
+            ids: ids
+        };
+        return ids;
+    });
+};
+
+Playlist.prototype.markFavouriteStates = function(items) {
+    var self = this;
+    return self.getLikedTrackIds().then(function(ids) {
+        (items || []).forEach(function(item) {
+            if (!item || !item.uri) return;
+            var match = item.uri.match(/^yam\/track\/([^/?#]+)/);
+            if (!match) return;
+            var id = match[1].split('@')[0].split(':')[0];
+            item.favourite = !!ids[id];
+        });
+        return items;
+    }).catch(function(err) {
+        if (self.logger && self.logger.warn) {
+            self.logger.warn('Unable to load Yandex likes for browse display: ' + (err && err.message ? err.message : err));
+        }
+        return items;
+    });
+};
+
 function getCoverUri(uriTemplate, size) {
     if (uriTemplate) {
         return `https://${uriTemplate.replace('%%', `${size}x${size}`)}`;

@@ -387,6 +387,7 @@ ts = Math.floor(Date.now() / 1000)   // секунды, не миллисеку�
 | `c8859f6` | `hq: true` по умолчанию в `config.json` (lossless-запрос по умолчанию) |
 | `dbc1835` | длина очереди через `stateMachine.getQueue()` |
 | — | `track.js` возвращает `quality` и `ext`; README: раздел «Логи и диагностика»; `api-test.js` — диагностика API на stdlib `fetch` |
+| — | лайки (раздел 3): карта `streamTrack` (URL потока → id трека) заполняется в `clearAddPlayTrack`/`prefetch`, `addToFavourites`/`removeFromFavourites` ходят в `/users/{uid}/likes/tracks/add-multiple` и `/remove`, `emitFavourites` обновляет сердечко, `emit`/тосты i18n, `markFavouriteStates` помечает треки в плейлистах/альбомах/радио/поиске |
 
 Подтверждённые факты, которые сняли ложные гипотезы:
 
