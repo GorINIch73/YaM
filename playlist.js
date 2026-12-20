@@ -329,6 +329,68 @@ Playlist.prototype.fetchAlbum = function() {
     return defer.promise;
 };
 
+var PLAYLIST_PAGE_SIZE = 100;
+Playlist.prototype.pageSize = PLAYLIST_PAGE_SIZE;
+
+// Load only playlist metadata and short track ids (rich-tracks=false): for a
+// large playlist (e.g. likes with thousands of tracks) the full payload is
+// tens of megabytes and freezes the Volumio UI if returned in one response.
+Playlist.prototype.fetchPlaylistIndex = function() {
+    var self = this;
+    if (self.shortTracks) {
+        return libQ.resolve(self.shortTracks);
+    }
+    var ids = self.playlist_id.split(':');
+    var user_id = (ids.length > 1) ? ids[0] : self.user_id;
+    var kind = (ids.length > 1) ? ids[1] : ids[0];
+    var defer = libQ.defer();
+
+    self.client.request.request({
+        method: 'GET',
+        url: '/users/{userId}/playlists/{kind}',
+        path: { userId: user_id, kind: kind },
+        query: { 'rich-tracks': false }
+    }).then(function (resp) {
+        var result = (resp && resp.result) || {};
+        if (result.title) self.title = result.title;
+        self.shortTracks = Array.isArray(result.tracks) ? result.tracks : [];
+        self.trackCount = result.trackCount || self.shortTracks.length;
+        defer.resolve(self.shortTracks);
+    }, function (err) {
+        defer.reject(err);
+    });
+    return defer.promise;
+};
+
+Playlist.prototype.fetchPage = function(page) {
+    var self = this;
+    var pageIndex = Math.max(0, Number(page) || 0);
+    return self.fetchPlaylistIndex().then(function (shorts) {
+        var start = pageIndex * PLAYLIST_PAGE_SIZE;
+        var slice = shorts.slice(start, start + PLAYLIST_PAGE_SIZE);
+        if (!slice.length) {
+            return libQ.resolve([]);
+        }
+        var trackIds = slice.map(function (item) { return String(item.id); });
+        var defer = libQ.defer();
+        self.client.tracks.getTracks({ 'track-ids': trackIds }).then(function (resp) {
+            var byId = {};
+            (resp.result || []).forEach(function (track) {
+                byId[String(track.id)] = track;
+            });
+            var songs = [];
+            slice.forEach(function (item) {
+                var track = byId[String(item.id)];
+                if (track) songs.push(self.trackToSong(track, false, false, self.playlist_id));
+            });
+            defer.resolve(songs);
+        }, function (err) {
+            defer.reject(err);
+        });
+        return defer.promise;
+    });
+};
+
 Playlist.prototype.explodeTrack = function(uri) {
     var self = this
     var defer = libQ.defer()
@@ -340,13 +402,14 @@ Playlist.prototype.explodeTrack = function(uri) {
         var uriParts = uri.split('/');
         var track_id = uriParts.pop();
         var ids = track_id.split('@');
+        var playlist_id = self.playlist_id || ids[1] || false;
         self.client.tracks.getTracks({
-            'track_ids': ids[0],
+            'track-ids': [ids[0]],
             'with_positions': false
         }).then(function (resp) {
-            var tracks = resp.result.map(function (x) { return self.trackToSong(x, false, false, false); });
+            var tracks = resp.result.map(function (x) { return self.trackToSong(x, false, false, playlist_id); });
             defer.resolve(tracks);
-        }).catch(function (err) {
+        }, function (err) {
             defer.reject(new Error(err));
         });
     }

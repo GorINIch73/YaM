@@ -537,6 +537,7 @@ yandexMusic.prototype.setTrackFavourite = function (data, liked) {
             var likesPlaylist = self.playlists[uid + ':3'];
             if (likesPlaylist) {
                 likesPlaylist.tracks = [];
+                likesPlaylist.shortTracks = null;
             }
             self.favouriteOverride = { trackId: trackId, liked: !!liked, at: Date.now() };
             self.favouriteRefreshSeq++;
@@ -579,7 +580,12 @@ yandexMusic.prototype.handleBrowseUri = function (curUri) {
         } else if (curUri.startsWith('yam/radio/')) {
             response = self.browseRadio(uriParts.pop());
         } else if (curUri.startsWith('yam/playlist/')) {
-            response = self.browsePlaylist(uriParts.pop());
+            var playlistMatch = curUri.match(/^yam\/playlist\/([^\/]+)(?:\/(\d+))?$/);
+            if (playlistMatch) {
+                response = self.browsePlaylist(playlistMatch[1], playlistMatch[2] ? parseInt(playlistMatch[2], 10) : 0);
+            } else {
+                response = libQ.reject();
+            }
         } else if (curUri.startsWith('yam/artist/')) {
             response = self.browseArtist(uriParts.pop());
         } else if (curUri.startsWith('yam/album/')) {
@@ -957,25 +963,45 @@ yandexMusic.prototype.browseRadio = function (playlist_id) {
     return defer.promise;
 };
 
-yandexMusic.prototype.browsePlaylist = function (playlist_id) {
+yandexMusic.prototype.browsePlaylist = function (playlist_id, page) {
     var self = this;
     var defer = libQ.defer();
+    var pageIndex = Math.max(0, Number(page) || 0);
 
     if (!self.playlists[playlist_id]) {
         self.playlists[playlist_id] = new playlist(self.client, self.uid, playlist_id, 'playlist', self.logger);
-        self.playlists[playlist_id].title = self.titles[playlist_id];
     }
+    var p = self.playlists[playlist_id];
+    if (!p.title) p.title = self.titles[playlist_id] || '';
 
-    self.playlists[playlist_id].fetch().then(function (tracks) {
-        return self.playlists[playlist_id].markFavouriteStates(tracks).then(function (tracks) {
+    p.fetchPage(pageIndex).then(function (tracks) {
+        return p.markFavouriteStates(tracks).then(function (tracks) {
+            var items = tracks.slice();
+            var total = p.shortTracks ? p.shortTracks.length : ((pageIndex + 1) * p.pageSize);
+            var nextStart = (pageIndex + 1) * p.pageSize;
+            if (total > nextStart) {
+                var last = Math.min(total, nextStart + p.pageSize);
+                var label = self.getI18n('LOAD_MORE') + ' (' + (nextStart + 1) + '–' + last + ')';
+                items.push({
+                    id: playlist_id + ':more:' + (pageIndex + 1),
+                    service: 'yam',
+                    type: 'folder',
+                    name: label,
+                    title: label,
+                    artist: '',
+                    album: '',
+                    albumart: '/albumart?sourceicon=music_service/yam/icons/playlist.png',
+                    uri: 'yam/playlist/' + playlist_id + '/' + (pageIndex + 1)
+                });
+            }
             var response = {
                 navigation: {
                     lists: [
                         {
                             "availableListViews": ["list"],
                             "type": "playlist",
-                            "title": self.playlists[playlist_id].title,
-                            "items": tracks
+                            "title": p.title || playlist_id,
+                            "items": items
                         }
                     ]
                 }
@@ -983,6 +1009,10 @@ yandexMusic.prototype.browsePlaylist = function (playlist_id) {
             defer.resolve(response);
         });
     }).fail(function (err) {
+        self.addDiagnosticLog('playlist browse failed', {
+            playlist: playlist_id, page: pageIndex,
+            message: err && err.message ? err.message : String(err)
+        });
         defer.reject(new Error());
     });
 
